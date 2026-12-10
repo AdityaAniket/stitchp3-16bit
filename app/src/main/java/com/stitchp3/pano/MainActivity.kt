@@ -1,5 +1,6 @@
 package com.stitchp3.pano
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -7,6 +8,7 @@ import android.graphics.ColorSpace
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -32,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -108,6 +111,29 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun publishPngToGallery(context: Context, sourceFile: File, displayName: String): Boolean {
+    if (!sourceFile.exists() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+    val values = ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/StitchP3")
+        put(MediaStore.Images.Media.IS_PENDING, 1)
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+    return try {
+        resolver.openOutputStream(uri)?.use { out ->
+            FileInputStream(sourceFile).use { inp -> inp.copyTo(out) }
+        }
+        values.clear()
+        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
 private fun decodeUriToRgb16Buffer(context: Context, uri: Uri, maxSidePx: Int = 2048): Triple<Int, Int, IntArray>? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.contentResolver.openInputStream(uri)?.use { input ->
@@ -147,7 +173,6 @@ private fun decodeUriToRgb16Buffer(context: Context, uri: Uri, maxSidePx: Int = 
     argbBitmap.getPixels(argb, 0, w, 0, 0, w, h)
     argbBitmap.recycle()
 
-    // Expand 8-bit sRGB/DisplayP3 channel to 16-bit (0..65535) with exact bit replication
     val rgb16 = IntArray(w * h * 3)
     var dst = 0
     for (i in 0 until (w * h)) {
@@ -215,7 +240,6 @@ fun StitchP3Screen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -251,7 +275,6 @@ fun StitchP3Screen(
             }
         }
 
-        // Source Selection Card
         Surface(
             shape = RoundedCornerShape(8.dp),
             border = BorderStroke(1.dp, Color(0xFF262626)),
@@ -291,7 +314,6 @@ fun StitchP3Screen(
             }
         }
 
-        // Projection Selector
         Surface(
             shape = RoundedCornerShape(8.dp),
             border = BorderStroke(1.dp, Color(0xFF262626)),
@@ -340,7 +362,6 @@ fun StitchP3Screen(
             }
         }
 
-        // Sliders
         Surface(
             shape = RoundedCornerShape(8.dp),
             border = BorderStroke(1.dp, Color(0xFF262626)),
@@ -375,7 +396,6 @@ fun StitchP3Screen(
             }
         }
 
-        // Toggles
         Surface(
             shape = RoundedCornerShape(8.dp),
             border = BorderStroke(1.dp, Color(0xFF262626)),
@@ -407,7 +427,6 @@ fun StitchP3Screen(
             )
         }
 
-        // Primary Stitch Action
         Button(
             onClick = {
                 val urisSnapshot = selectedUris
@@ -442,9 +461,10 @@ fun StitchP3Screen(
                         val bufs = Array(decoded.size) { decoded[it].third }
 
                         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                        val outFile = File(exportDir, "StitchP3_${stamp}_16bit.png").absolutePath
+                        val fileName = "StitchP3_${stamp}_16bit.png"
+                        val outFileObj = File(exportDir, fileName)
 
-                        onStitchFrames(
+                        val nativeMsg = onStitchFrames(
                             widths,
                             heights,
                             bufs,
@@ -456,8 +476,19 @@ fun StitchP3Screen(
                             cropVal,
                             lensVal,
                             mpCapVal,
-                            outFile
+                            outFileObj.absolutePath
                         )
+
+                        if (nativeMsg.startsWith("STITCHED")) {
+                            val savedGallery = publishPngToGallery(appContext, outFileObj, fileName)
+                            if (savedGallery) {
+                                "$nativeMsg [SAVED TO GALLERY: Pictures/StitchP3/$fileName]"
+                            } else {
+                                nativeMsg
+                            }
+                        } else {
+                            nativeMsg
+                        }
                     }
                     statusLog = result
                     isProcessing = false
@@ -480,7 +511,6 @@ fun StitchP3Screen(
             )
         }
 
-        // Secondary Encoder Verification Button
         OutlinedButton(
             onClick = {
                 val outFile = File(exportDir, "stitchp3_16bit_p3_test.png").absolutePath
@@ -502,7 +532,6 @@ fun StitchP3Screen(
             )
         }
 
-        // Status Console
         Surface(
             shape = RoundedCornerShape(6.dp),
             border = BorderStroke(1.dp, Color(0xFF222222)),

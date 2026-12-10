@@ -37,13 +37,13 @@ void onPngWarning(png_structp /* png_ptr */, png_const_charp warning_msg) {
 struct FrameData {
     int width = 0;
     int height = 0;
-    // Interleaved 16-bit RGB (0..65535 per channel)
     std::vector<uint16_t> rgb16;
-    // Estimated offset & roll relative to panorama canvas
+    // Position of top-left of this frame in panorama coordinates
     double offsetX = 0.0;
     double offsetY = 0.0;
+    // Roll angle in radians (around frame center)
     double rollRad = 0.0;
-    // Per-channel exposure/color gains (R, G, B)
+    // Per-channel gains
     double gainR = 1.0;
     double gainG = 1.0;
     double gainB = 1.0;
@@ -69,7 +69,6 @@ inline uint16_t toUint16(double normVal) {
     return static_cast<uint16_t>(c);
 }
 
-// Radial lens distortion correction (Brown-Conrady k1, k2)
 inline void undistortNormalized(double nx, double ny, bool enabled, double& outNx, double& outNy) {
     if (!enabled) {
         outNx = nx;
@@ -77,23 +76,13 @@ inline void undistortNormalized(double nx, double ny, bool enabled, double& outN
         return;
     }
     const double r2 = nx * nx + ny * ny;
-    // Subtle quality-first barrel/pincushion calibration factor
-    const double k1 = -0.045;
-    const double k2 = 0.012;
+    const double k1 = -0.025;
+    const double k2 = 0.005;
     const double factor = 1.0 + k1 * r2 + k2 * r2 * r2;
     outNx = nx * factor;
     outNy = ny * factor;
 }
 
-// Compute luminance [0..1] for alignment & seam cost
-inline double luminance16(const uint16_t* rgb) {
-    const double r = rgb[0] / 65535.0;
-    const double g = rgb[1] / 65535.0;
-    const double b = rgb[2] / 65535.0;
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-// Sample a frame with lens calibration and bilinear interpolation
 void sampleFrameBilinear(
         const FrameData& frame,
         double sx,
@@ -151,18 +140,21 @@ void sampleFrameBilinear(
     valid = true;
 }
 
-// Estimate pairwise shift (dx, dy) from frame A to frame B using grid NCC search
-void estimatePairShift(
+// Estimate offset (offsetB_X, offsetB_Y) of frame B relative to frame A (where A is at (0,0)),
+// plus relative roll angle (rollB - rollA).
+// Note: if B is shifted right by +dx relative to A, then pixel (xB, yB) in B corresponds to (xB + dx, yB + dy) in A.
+void estimateRelativePose(
         const FrameData& a,
         const FrameData& b,
         bool lensCalib,
-        double& outDx,
-        double& outDy) {
-    const int step = std::max(1, std::min(a.width, a.height) / 160);
-    const int wA = std::max(8, a.width / step);
-    const int hA = std::max(8, a.height / step);
-    const int wB = std::max(8, b.width / step);
-    const int hB = std::max(8, b.height / step);
+        double& outRelDx,
+        double& outRelDy,
+        double& outRelRollRad) {
+    const int step = std::max(2, std::min(a.width, a.height) / 120);
+    const int wA = std::max(16, a.width / step);
+    const int hA = std::max(16, a.height / step);
+    const int wB = std::max(16, b.width / step);
+    const int hB = std::max(16, b.height / step);
 
     std::vector<double> lumA(static_cast<size_t>(wA) * hA, 0.0);
     std::vector<double> lumB(static_cast<size_t>(wB) * hB, 0.0);
@@ -189,66 +181,92 @@ void estimatePairShift(
         }
     }
 
-    // Search shifts across overlapping region (default horizontal panorama progression)
-    double bestScore = -1.0;
-    int bestShiftX = wA / 2;
-    int bestShiftY = 0;
+    // Search dx in [-wB*0.8, +wA*0.8] and dy in [-hB*0.35, +hA*0.35]
+    // where pixel (xb, yb) in B maps to (xb + dx, yb + dy) in A.
+    double bestScore = -1e9;
+    int bestDx = 0;
+    int bestDy = 0;
+    double bestRollDeg = 0.0;
 
-    const int minShiftX = -wB / 2;
-    const int maxShiftX = wA;
-    const int maxShiftY = std::max(4, hA / 5);
+    const int minDx = -static_cast<int>(wB * 0.8);
+    const int maxDx = static_cast<int>(wA * 0.8);
+    const int maxDy = std::max(6, static_cast<int>(hB * 0.35));
 
-    for (int dy = -maxShiftY; dy <= maxShiftY; dy += 2) {
-        for (int dx = minShiftX; dx <= maxShiftX; dx += 2) {
-            int ox0 = std::max(0, dx);
-            int oy0 = std::max(0, dy);
-            int ox1 = std::min(wA, dx + wB);
-            int oy1 = std::min(hA, dy + hB);
-            int ow = ox1 - ox0;
-            int oh = oy1 - oy0;
-            if (ow < wA / 5 || oh < hA / 3) continue;
+    const double rollCandidatesDeg[] = {-4.0, -2.0, 0.0, 2.0, 4.0};
 
-            double sumA = 0.0, sumB = 0.0;
-            int count = 0;
-            for (int y = oy0; y < oy1; y += 2) {
-                for (int x = ox0; x < ox1; x += 2) {
-                    sumA += lumA[static_cast<size_t>(y) * wA + x];
-                    sumB += lumB[static_cast<size_t>(y - dy) * wB + (x - dx)];
-                    ++count;
+    for (double rollDeg : rollCandidatesDeg) {
+        double rad = rollDeg * 3.14159265358979323846 / 180.0;
+        double cosR = std::cos(rad);
+        double sinR = std::sin(rad);
+        double cxB = wB * 0.5;
+        double cyB = hB * 0.5;
+
+        for (int dy = -maxDy; dy <= maxDy; dy += 2) {
+            for (int dx = minDx; dx <= maxDx; dx += 2) {
+                int ox0 = std::max(0, dx);
+                int oy0 = std::max(0, dy);
+                int ox1 = std::min(wA, dx + wB);
+                int oy1 = std::min(hA, dy + hB);
+                int ow = ox1 - ox0;
+                int oh = oy1 - oy0;
+                if (ow < wA / 5 || oh < hA / 4) continue;
+
+                double sumA = 0.0, sumB = 0.0;
+                int count = 0;
+                for (int y = oy0; y < oy1; y += 2) {
+                    for (int x = ox0; x < ox1; x += 2) {
+                        double rx = (x - dx) - cxB;
+                        double ry = (y - dy) - cyB;
+                        int bx = static_cast<int>(std::lround(cxB + rx * cosR - ry * sinR));
+                        int by = static_cast<int>(std::lround(cyB + rx * sinR + ry * cosR));
+                        if (bx < 0 || by < 0 || bx >= wB || by >= hB) continue;
+
+                        sumA += lumA[static_cast<size_t>(y) * wA + x];
+                        sumB += lumB[static_cast<size_t>(by) * wB + bx];
+                        ++count;
+                    }
                 }
-            }
-            if (count < 16) continue;
-            double meanA = sumA / count;
-            double meanB = sumB / count;
+                if (count < 20) continue;
+                double meanA = sumA / count;
+                double meanB = sumB / count;
 
-            double num = 0.0, denA = 0.0, denB = 0.0;
-            for (int y = oy0; y < oy1; y += 2) {
-                for (int x = ox0; x < ox1; x += 2) {
-                    double da = lumA[static_cast<size_t>(y) * wA + x] - meanA;
-                    double db = lumB[static_cast<size_t>(y - dy) * wB + (x - dx)] - meanB;
-                    num += da * db;
-                    denA += da * da;
-                    denB += db * db;
+                double num = 0.0, denA = 0.0, denB = 0.0;
+                for (int y = oy0; y < oy1; y += 2) {
+                    for (int x = ox0; x < ox1; x += 2) {
+                        double rx = (x - dx) - cxB;
+                        double ry = (y - dy) - cyB;
+                        int bx = static_cast<int>(std::lround(cxB + rx * cosR - ry * sinR));
+                        int by = static_cast<int>(std::lround(cyB + rx * sinR + ry * cosR));
+                        if (bx < 0 || by < 0 || bx >= wB || by >= hB) continue;
+
+                        double da = lumA[static_cast<size_t>(y) * wA + x] - meanA;
+                        double db = lumB[static_cast<size_t>(by) * wB + bx] - meanB;
+                        num += da * db;
+                        denA += da * da;
+                        denB += db * db;
+                    }
                 }
-            }
-            double denom = std::sqrt(denA * denB) + 1e-9;
-            double ncc = num / denom;
-            // Slight prior favoring horizontal overlap
-            double prior = 1.0 - 0.05 * (std::abs(dy) / static_cast<double>(std::max(1, maxShiftY)));
-            double score = ncc * prior;
-            if (score > bestScore) {
-                bestScore = score;
-                bestShiftX = dx;
-                bestShiftY = dy;
+                double ncc = num / (std::sqrt(denA * denB) + 1e-9);
+                // Prefer larger overlap and smaller roll/vertical drift
+                double overlapBonus = 0.08 * (static_cast<double>(count) / ((wA * hA) * 0.25));
+                double penalty = 0.03 * (std::abs(dy) / static_cast<double>(std::max(1, maxDy)))
+                               + 0.015 * std::abs(rollDeg);
+                double score = ncc + overlapBonus - penalty;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestDx = dx;
+                    bestDy = dy;
+                    bestRollDeg = rollDeg;
+                }
             }
         }
     }
 
-    outDx = static_cast<double>(bestShiftX * step);
-    outDy = static_cast<double>(bestShiftY * step);
+    outRelDx = static_cast<double>(bestDx * step);
+    outRelDy = static_cast<double>(bestDy * step);
+    outRelRollRad = bestRollDeg * 3.14159265358979323846 / 180.0;
 }
 
-// Compute per-channel exposure/color gains across sequential frame overlaps
 void computeExposureBalance(std::vector<FrameData>& frames, float strength) {
     if (frames.empty()) return;
     for (auto& f : frames) {
@@ -265,7 +283,6 @@ void computeExposureBalance(std::vector<FrameData>& frames, float strength) {
         double sumCurR = 1e-5, sumCurG = 1e-5, sumCurB = 1e-5;
         int samples = 0;
 
-        // Sample right strip of prev and left strip of cur
         int stripW = std::max(8, std::min(prev.width, cur.width) / 6);
         int h = std::min(prev.height, cur.height);
         for (int y = 0; y < h; y += 4) {
@@ -285,10 +302,9 @@ void computeExposureBalance(std::vector<FrameData>& frames, float strength) {
         }
 
         if (samples > 0) {
-            double rawR = std::clamp(sumPrevR / sumCurR, 0.5, 2.0);
-            double rawG = std::clamp(sumPrevG / sumCurG, 0.5, 2.0);
-            double rawB = std::clamp(sumPrevB / sumCurB, 0.5, 2.0);
-            // Blend gains with previous frame's cumulative gain
+            double rawR = std::clamp(sumPrevR / sumCurR, 0.65, 1.55);
+            double rawG = std::clamp(sumPrevG / sumCurG, 0.65, 1.55);
+            double rawB = std::clamp(sumPrevB / sumCurB, 0.65, 1.55);
             cur.gainR = prev.gainR * (1.0 + s * (rawR - 1.0));
             cur.gainG = prev.gainG * (1.0 + s * (rawG - 1.0));
             cur.gainB = prev.gainB * (1.0 + s * (rawB - 1.0));
@@ -296,7 +312,6 @@ void computeExposureBalance(std::vector<FrameData>& frames, float strength) {
     }
 }
 
-// Writes a 16-bit per channel (RGB, 48-bit/pixel) lossless PNG with Display P3 cHRM & gAMA chunks.
 bool write16BitDisplayP3Png(
         const std::string& outPath,
         uint32_t width,
@@ -474,8 +489,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         size_t expected = static_cast<size_t>(frames[i].width) * frames[i].height * 3;
         frames[i].rgb16.resize(expected, 0);
         for (size_t k = 0; k < expected && static_cast<jsize>(k) < len; ++k) {
-            int val = rawBuf[k];
-            frames[i].rgb16[k] = static_cast<uint16_t>(std::clamp(val, 0, 65535));
+            frames[i].rgb16[k] = static_cast<uint16_t>(std::clamp(rawBuf[k], 0, 65535));
         }
 
         env->ReleaseIntArrayElements(bufArr, rawBuf, JNI_ABORT);
@@ -495,31 +509,29 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
     params.autoLensCalib = (autoLensCalib == JNI_TRUE);
     params.maxMegapixels = std::clamp(maxMegapixels, 50, 1000);
 
-    // 1. Pairwise alignment & horizon roll estimation
+    // 1. Pairwise pose alignment
     frames[0].offsetX = 0.0;
     frames[0].offsetY = 0.0;
     frames[0].rollRad = 0.0;
 
     for (size_t i = 1; i < frames.size(); ++i) {
-        double dx = 0.0, dy = 0.0;
-        estimatePairShift(frames[i - 1], frames[i], params.autoLensCalib, dx, dy);
+        double dx = 0.0, dy = 0.0, relRoll = 0.0;
+        estimateRelativePose(frames[i - 1], frames[i], params.autoLensCalib, dx, dy, relRoll);
         frames[i].offsetX = frames[i - 1].offsetX + dx;
         frames[i].offsetY = frames[i - 1].offsetY + dy;
-        if (params.autoStraighten && std::abs(dx) > 1.0) {
-            frames[i].rollRad = std::atan2(dy, dx) * 0.25;
-        }
+        frames[i].rollRad = params.autoStraighten ? (frames[i - 1].rollRad + relRoll) : 0.0;
     }
 
-    // 2. Exposure & color balance compensation across overlaps
+    // 2. Exposure & color balance across overlaps
     computeExposureBalance(frames, params.exposureBalanceStrength);
 
-    // 3. Determine projection mode (0=AUTO, 1=EQUIRECT, 2=CYLINDRICAL, 3=PLANAR)
+    // 3. Projection mode (0=AUTO, 1=EQUIRECT, 2=CYLINDRICAL, 3=PLANAR)
     int activeProj = params.projectionMode;
     if (activeProj == 0) {
         activeProj = (frames.size() >= 3) ? 2 : 3;
     }
 
-    // 4. Compute rough panorama bounds
+    // 4. Panorama bounds
     double minX = 0.0, minY = 0.0;
     double maxX = static_cast<double>(frames[0].width);
     double maxY = static_cast<double>(frames[0].height);
@@ -533,9 +545,9 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
     double rawW = std::max(64.0, maxX - minX);
     double rawH = std::max(64.0, maxY - minY);
 
-    // Apply user MP ceiling + safe RAM guard (~64 MP working buffer max on mobile)
+    // Apply MP ceiling + safe RAM guard
     const double userMaxPixels = static_cast<double>(params.maxMegapixels) * 1e6;
-    const double safeMobilePixels = 64.0 * 1e6;
+    const double safeMobilePixels = 48.0 * 1e6;
     const double targetPixels = std::min(userMaxPixels, safeMobilePixels);
     const double currentPixels = rawW * rawH;
     double scale = 1.0;
@@ -546,17 +558,19 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
     int outW = std::max(64, static_cast<int>(std::round(rawW * scale)));
     int outH = std::max(64, static_cast<int>(std::round(rawH * scale)));
 
-    // 5. Render composite with projection warping, anti-ghosting seam preference & blending
     std::vector<double> accR(static_cast<size_t>(outW) * outH, 0.0);
     std::vector<double> accG(static_cast<size_t>(outW) * outH, 0.0);
     std::vector<double> accB(static_cast<size_t>(outW) * outH, 0.0);
     std::vector<double> accW(static_cast<size_t>(outW) * outH, 0.0);
+    std::vector<int> coverCount(static_cast<size_t>(outW) * outH, 0);
 
     const double blendFactor = clamp01(params.blendingStrength);
     const double invScale = (scale > 0.0) ? (1.0 / scale) : 1.0;
 
     for (size_t idxF = 0; idxF < frames.size(); ++idxF) {
         const auto& f = frames[idxF];
+        const double cx = f.width * 0.5;
+        const double cy = f.height * 0.5;
         const double cosR = std::cos(-f.rollRad);
         const double sinR = std::sin(-f.rollRad);
 
@@ -573,33 +587,24 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
                 double lx = panX - f.offsetX;
                 double ly = panY - f.offsetY;
 
-                // Projection warping
-                if (activeProj == 2 && f.width > 1) {
-                    // Cylindrical mapping around frame center
-                    double cx = f.width * 0.5;
-                    double cy = f.height * 0.5;
-                    double focal = std::max(1.0, f.width * 0.85);
-                    double theta = (lx - cx) / focal;
-                    lx = cx + focal * std::tan(theta);
-                    ly = cy + (ly - cy) / std::cos(theta);
-                } else if (activeProj == 1 && f.width > 1 && f.height > 1) {
-                    // Equirectangular subtle spherical pitch/yaw mapping
-                    double cx = f.width * 0.5;
-                    double cy = f.height * 0.5;
-                    double nx = (lx - cx) / cx;
-                    double ny = (ly - cy) / cy;
-                    lx = cx + std::sin(nx * 0.6) * cx;
-                    ly = cy + std::sin(ny * 0.4) * cy;
-                }
-
-                // Apply roll correction around frame center
+                // Roll correction around frame center
                 if (params.autoStraighten && std::abs(f.rollRad) > 1e-5) {
-                    double cx = f.width * 0.5;
-                    double cy = f.height * 0.5;
                     double dx = lx - cx;
                     double dy = ly - cy;
                     lx = cx + dx * cosR - dy * sinR;
                     ly = cy + dx * sinR + dy * cosR;
+                }
+
+                // Gentle projection mapping
+                if (activeProj == 2 && f.width > 1) {
+                    double focal = std::max(1.0, f.width * 1.4);
+                    double theta = std::clamp((lx - cx) / focal, -0.5, 0.5);
+                    lx = cx + focal * std::tan(theta * 0.65);
+                } else if (activeProj == 1 && f.width > 1 && f.height > 1) {
+                    double nx = std::clamp((lx - cx) / cx, -1.0, 1.0);
+                    double ny = std::clamp((ly - cy) / cy, -1.0, 1.0);
+                    lx = cx + std::sin(nx * 0.4) * cx;
+                    ly = cy + std::sin(ny * 0.25) * cy;
                 }
 
                 double r = 0.0, g = 0.0, b = 0.0;
@@ -607,20 +612,18 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
                 sampleFrameBilinear(f, lx, ly, params.autoLensCalib, r, g, b, valid);
                 if (!valid) continue;
 
-                // Feather weight toward frame edges; anti-ghosting sharpens seam transition
                 double uNorm = (f.width > 1) ? (lx / (f.width - 1)) : 0.5;
                 double vNorm = (f.height > 1) ? (ly / (f.height - 1)) : 0.5;
                 double edgeX = std::max(0.0, std::min(uNorm, 1.0 - uNorm) * 2.0);
                 double edgeY = std::max(0.0, std::min(vNorm, 1.0 - vNorm) * 2.0);
-                double feather = std::clamp(std::min(edgeX, edgeY), 0.05, 1.0);
+                double feather = std::clamp(std::min(edgeX, edgeY), 0.02, 1.0);
 
                 double weight = 1.0;
                 if (blendFactor > 0.01) {
-                    double exponent = params.antiGhosting ? (2.5 * blendFactor + 0.5) : (1.0 * blendFactor + 0.25);
-                    weight = std::pow(feather, exponent) + 1e-4;
+                    double exponent = params.antiGhosting ? (3.0 * blendFactor + 0.5) : (1.2 * blendFactor + 0.2);
+                    weight = std::pow(feather, exponent) + 1e-5;
                 } else {
-                    // Hard seam switch when blending strength is ~0
-                    weight = (idxF == frames.size() - 1) ? 1.0 : 0.02;
+                    weight = 1.0;
                 }
 
                 size_t pIdx = static_cast<size_t>(py) * outW + px;
@@ -628,30 +631,33 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
                 accG[pIdx] += g * f.gainG * weight;
                 accB[pIdx] += b * f.gainB * weight;
                 accW[pIdx] += weight;
+                coverCount[pIdx] += 1;
             }
         }
     }
 
-    // 6. Auto-crop black/unmapped borders if enabled
+    // Auto-crop: shrink inward until borders have strong coverage
     int cropX0 = 0, cropY0 = 0, cropX1 = outW - 1, cropY1 = outH - 1;
     if (params.autoCrop) {
-        int foundMinX = outW, foundMinY = outH, foundMaxX = -1, foundMaxY = -1;
-        for (int y = 0; y < outH; ++y) {
+        auto rowHasGap = [&](int y) {
+            int covered = 0;
             for (int x = 0; x < outW; ++x) {
-                if (accW[static_cast<size_t>(y) * outW + x] > 1e-3) {
-                    foundMinX = std::min(foundMinX, x);
-                    foundMinY = std::min(foundMinY, y);
-                    foundMaxX = std::max(foundMaxX, x);
-                    foundMaxY = std::max(foundMaxY, y);
-                }
+                if (coverCount[static_cast<size_t>(y) * outW + x] > 0) ++covered;
             }
-        }
-        if (foundMaxX > foundMinX && foundMaxY > foundMinY) {
-            cropX0 = foundMinX;
-            cropY0 = foundMinY;
-            cropX1 = foundMaxX;
-            cropY1 = foundMaxY;
-        }
+            return covered < (outW * 85) / 100;
+        };
+        auto colHasGap = [&](int x) {
+            int covered = 0;
+            for (int y = 0; y < outH; ++y) {
+                if (coverCount[static_cast<size_t>(y) * outW + x] > 0) ++covered;
+            }
+            return covered < (outH * 85) / 100;
+        };
+
+        while (cropY0 < cropY1 && rowHasGap(cropY0)) ++cropY0;
+        while (cropY1 > cropY0 && rowHasGap(cropY1)) --cropY1;
+        while (cropX0 < cropX1 && colHasGap(cropX0)) ++cropX0;
+        while (cropX1 > cropX0 && colHasGap(cropX1)) --cropX1;
     }
 
     const uint32_t finalW = static_cast<uint32_t>(std::max(1, cropX1 - cropX0 + 1));
