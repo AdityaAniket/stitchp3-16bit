@@ -1,711 +1,136 @@
 #include <jni.h>
-#include <android/log.h>
 #include <png.h>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/features2d.hpp>
+#include <opencv2/stitching.hpp>
+#include <opencv2/stitching/warpers.hpp>
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
-#include <cstring>
-#include <limits>
 #include <string>
 #include <vector>
 
-#define LOG_TAG "StitchP3Native"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-
 namespace {
-
-struct PngErrorContext {
-    std::string lastError;
-};
-
-void onPngError(png_structp png_ptr, png_const_charp error_msg) {
-    auto* ctx = static_cast<PngErrorContext*>(png_get_error_ptr(png_ptr));
-    if (ctx && error_msg) {
-        ctx->lastError = error_msg;
+// 8-bit BGR (Display P3 values) -> tagged 16-bit RGB PNG
+bool writeP3Png(const std::string& path, const cv::Mat& img) {
+    std::vector<png_byte> row(static_cast<size_t>(img.cols) * 6);
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    if (!info || setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, &info); std::fclose(fp); return false;
     }
-    LOGE("libpng error: %s", error_msg ? error_msg : "unknown");
-    longjmp(png_jmpbuf(png_ptr), 1);
+    png_init_io(png, fp);
+    png_set_IHDR(png, info, img.cols, img.rows, 16, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_set_gAMA(png, info, 0.45455);
+    png_set_cHRM(png, info, .3127, .329, .68, .32, .265, .69, .15, .06);
+    png_write_info(png, info);
+    const png_byte name[5] = {'c','I','C','P',0};
+    const png_byte p3[4] = {12, 13, 0, 1};   // P3 primaries, sRGB curve, RGB, full range
+    png_write_chunk(png, name, p3, 4);
+    for (int y = 0; y < img.rows; ++y) {
+        const cv::Vec3b* s = img.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < img.cols; ++x)
+            for (int c = 0; c < 3; ++c)
+                row[x * 6 + c * 2] = row[x * 6 + c * 2 + 1] = s[x][2 - c];
+        png_write_row(png, row.data());
+    }
+    png_write_end(png, info);
+    png_destroy_write_struct(&png, &info);
+    return std::fclose(fp) == 0;
 }
 
-void onPngWarning(png_structp /* png_ptr */, png_const_charp warning_msg) {
-    LOGI("libpng warning: %s", warning_msg ? warning_msg : "");
+// Trim the emptiest edge until no uncovered pixels touch the border
+cv::Rect innerCrop(const cv::Mat& m) {
+    cv::Rect r(0, 0, m.cols, m.rows);
+    while (r.width > 16 && r.height > 16) {
+        auto gap = [&](cv::Rect e) { return 1.0 - double(cv::countNonZero(m(e))) / e.area(); };
+        double g[4] = {gap({r.x, r.y, r.width, 1}), gap({r.x, r.y + r.height - 1, r.width, 1}),
+                       gap({r.x, r.y, 1, r.height}), gap({r.x + r.width - 1, r.y, 1, r.height})};
+        int i = int(std::max_element(g, g + 4) - g);
+        if (g[i] == 0) break;
+        if (i == 0) { ++r.y; --r.height; } else if (i == 1) --r.height;
+        else if (i == 2) { ++r.x; --r.width; } else --r.width;
+    }
+    return r;
 }
 
-struct FrameData {
-    int width = 0;
-    int height = 0;
-    std::vector<uint16_t> rgb16;
-    double offsetX = 0.0;
-    double offsetY = 0.0;
-    double rollRad = 0.0;
-    // Scalar luminance gain (kept identical across R, G, B to avoid color/hue casts)
-    double gain = 1.0;
-};
-
-struct StitchParams {
-    int projectionMode = 0; // 0=AUTO, 1=EQUIRECT, 2=CYLINDRICAL, 3=PLANAR
-    float blendingStrength = 0.85f;
-    float exposureBalanceStrength = 0.80f;
-    bool antiGhosting = true;
-    bool autoStraighten = true;
-    bool autoCrop = true;
-    bool autoLensCalib = true;
-    int maxMegapixels = 1000;
-};
-
-inline double clamp01(double v) {
-    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+std::string str(JNIEnv* env, jstring s) {
+    const char* c = env->GetStringUTFChars(s, nullptr);
+    std::string out(c); env->ReleaseStringUTFChars(s, c); return out;
+}
 }
 
-inline uint16_t toUint16(double normVal) {
-    double c = clamp01(normVal) * 65535.0 + 0.5;
-    return static_cast<uint16_t>(c);
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_stitchp3_pano_MainActivity_nativePipelineStatus(JNIEnv* env, jobject) {
+    return env->NewStringUTF("OpenCV stitching | 16-bit P3 PNG");
 }
 
-inline void undistortNormalized(double nx, double ny, bool enabled, double& outNx, double& outNy) {
-    if (!enabled) {
-        outNx = nx;
-        outNy = ny;
-        return;
-    }
-    const double r2 = nx * nx + ny * ny;
-    const double k1 = -0.015;
-    const double k2 = 0.003;
-    const double factor = 1.0 + k1 * r2 + k2 * r2 * r2;
-    outNx = nx * factor;
-    outNy = ny * factor;
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_stitchp3_pano_MainActivity_nativeWriteTestPatternP3Png(JNIEnv* env, jobject, jstring out) {
+    cv::Mat m(256, 512, CV_8UC3);
+    for (int y = 0; y < 256; ++y)
+        for (int x = 0; x < 512; ++x) m.at<cv::Vec3b>(y, x) = cv::Vec3b(y, 255 - std::abs(x / 2 - y), x / 2);
+    return env->NewStringUTF(writeP3Png(str(env, out), m) ? "EXPORTED TEST PNG" : "FAILED");
 }
 
-void sampleFrameBilinear(
-        const FrameData& frame,
-        double sx,
-        double sy,
-        bool lensCalib,
-        double& outR,
-        double& outG,
-        double& outB,
-        bool& valid) {
-    double u = sx;
-    double v = sy;
-    if (lensCalib && frame.width > 1 && frame.height > 1) {
-        const double cx = (frame.width - 1) * 0.5;
-        const double cy = (frame.height - 1) * 0.5;
-        const double halfDiag = std::hypot(cx, cy);
-        double nx = (sx - cx) / halfDiag;
-        double ny = (sy - cy) / halfDiag;
-        double ux = nx;
-        double uy = ny;
-        undistortNormalized(nx, ny, true, ux, uy);
-        u = cx + ux * halfDiag;
-        v = cy + uy * halfDiag;
-    }
-
-    if (u < 0.0 || v < 0.0 || u > (frame.width - 1) || v > (frame.height - 1)) {
-        valid = false;
-        outR = outG = outB = 0.0;
-        return;
-    }
-
-    const int x0 = static_cast<int>(std::floor(u));
-    const int y0 = static_cast<int>(std::floor(v));
-    const int x1 = std::min(x0 + 1, frame.width - 1);
-    const int y1 = std::min(y0 + 1, frame.height - 1);
-    const double fx = u - x0;
-    const double fy = v - y0;
-
-    auto at = [&](int px, int py, int ch) -> double {
-        return frame.rgb16[(static_cast<size_t>(py) * frame.width + px) * 3 + ch] / 65535.0;
-    };
-
-    auto bilerp = [&](int ch) -> double {
-        const double c00 = at(x0, y0, ch);
-        const double c10 = at(x1, y0, ch);
-        const double c01 = at(x0, y1, ch);
-        const double c11 = at(x1, y1, ch);
-        const double top = c00 + (c10 - c00) * fx;
-        const double bot = c01 + (c11 - c01) * fx;
-        return top + (bot - top) * fy;
-    };
-
-    outR = bilerp(0);
-    outG = bilerp(1);
-    outB = bilerp(2);
-    valid = true;
-}
-
-void buildStructureMap(
-        const FrameData& f,
-        int step,
-        bool lensCalib,
-        int& outW,
-        int& outH,
-        std::vector<double>& outMap) {
-    outW = std::max(32, f.width / step);
-    outH = std::max(32, f.height / step);
-    std::vector<double> lum(static_cast<size_t>(outW) * outH, 0.0);
-
-    for (int y = 0; y < outH; ++y) {
-        int sy = std::min(f.height - 1, y * step);
-        for (int x = 0; x < outW; ++x) {
-            int sx = std::min(f.width - 1, x * step);
-            double r = 0, g = 0, b = 0;
-            bool ok = false;
-            sampleFrameBilinear(f, sx, sy, lensCalib, r, g, b, ok);
-            lum[static_cast<size_t>(y) * outW + x] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        }
-    }
-
-    outMap.resize(static_cast<size_t>(outW) * outH, 0.0);
-    for (int y = 0; y < outH; ++y) {
-        int ym = std::max(0, y - 1);
-        int yp = std::min(outH - 1, y + 1);
-        for (int x = 0; x < outW; ++x) {
-            int xm = std::max(0, x - 1);
-            int xp = std::min(outW - 1, x + 1);
-            double gx = lum[static_cast<size_t>(y) * outW + xp] - lum[static_cast<size_t>(y) * outW + xm];
-            double gy = lum[static_cast<size_t>(yp) * outW + x] - lum[static_cast<size_t>(ym) * outW + x];
-            double grad = std::hypot(gx, gy);
-            double l = lum[static_cast<size_t>(y) * outW + x];
-            outMap[static_cast<size_t>(y) * outW + x] = 0.75 * grad + 0.25 * l;
-        }
-    }
-}
-
-void estimateRelativePose(
-        const FrameData& a,
-        const FrameData& b,
-        bool lensCalib,
-        double& outRelDx,
-        double& outRelDy,
-        double& outRelRollRad) {
-    const int step = std::max(2, std::min(a.width, a.height) / 180);
-    int wA = 0, hA = 0, wB = 0, hB = 0;
-    std::vector<double> mapA, mapB;
-    buildStructureMap(a, step, lensCalib, wA, hA, mapA);
-    buildStructureMap(b, step, lensCalib, wB, hB, mapB);
-
-    double bestScore = -1e9;
-    int bestDx = 0;
-    int bestDy = 0;
-    double bestRollDeg = 0.0;
-
-    const int minDx = -static_cast<int>(wB * 0.75);
-    const int maxDx = static_cast<int>(wA * 0.75);
-    const int maxDy = std::max(8, static_cast<int>(hB * 0.25));
-    const double rollCandidatesDeg[] = {-1.5, -0.75, 0.0, 0.75, 1.5};
-
-    auto evalPose = [&](int dx, int dy, double rollDeg, double& outScore) -> bool {
-        double rad = rollDeg * 3.14159265358979323846 / 180.0;
-        double cosR = std::cos(rad);
-        double sinR = std::sin(rad);
-        double cxB = wB * 0.5;
-        double cyB = hB * 0.5;
-
-        int ox0 = std::max(0, dx);
-        int oy0 = std::max(0, dy);
-        int ox1 = std::min(wA, dx + wB);
-        int oy1 = std::min(hA, dy + hB);
-        if (ox1 - ox0 < wA / 5 || oy1 - oy0 < hA / 4) return false;
-
-        double sumA = 0.0, sumB = 0.0;
-        int count = 0;
-        for (int y = oy0; y < oy1; ++y) {
-            for (int x = ox0; x < ox1; ++x) {
-                double rx = (x - dx) - cxB;
-                double ry = (y - dy) - cyB;
-                int bx = static_cast<int>(std::lround(cxB + rx * cosR - ry * sinR));
-                int by = static_cast<int>(std::lround(cyB + rx * sinR + ry * cosR));
-                if (bx < 0 || by < 0 || bx >= wB || by >= hB) continue;
-                sumA += mapA[static_cast<size_t>(y) * wA + x];
-                sumB += mapB[static_cast<size_t>(by) * wB + bx];
-                ++count;
-            }
-        }
-        if (count < 32) return false;
-        double meanA = sumA / count;
-        double meanB = sumB / count;
-
-        double num = 0.0, denA = 0.0, denB = 0.0;
-        for (int y = oy0; y < oy1; ++y) {
-            for (int x = ox0; x < ox1; ++x) {
-                double rx = (x - dx) - cxB;
-                double ry = (y - dy) - cyB;
-                int bx = static_cast<int>(std::lround(cxB + rx * cosR - ry * sinR));
-                int by = static_cast<int>(std::lround(cyB + rx * sinR + ry * cosR));
-                if (bx < 0 || by < 0 || bx >= wB || by >= hB) continue;
-                double da = mapA[static_cast<size_t>(y) * wA + x] - meanA;
-                double db = mapB[static_cast<size_t>(by) * wB + bx] - meanB;
-                num += da * db;
-                denA += da * da;
-                denB += db * db;
-            }
-        }
-        double ncc = num / (std::sqrt(denA * denB) + 1e-9);
-        double overlapFrac = static_cast<double>(count) / std::max(1.0, static_cast<double>(wA * hA) * 0.25);
-        outScore = ncc
-                 + 0.08 * std::min(1.5, overlapFrac)
-                 - 0.04 * (std::abs(dy) / static_cast<double>(std::max(1, maxDy)))
-                 - 0.015 * std::abs(rollDeg);
-        return true;
-    };
-
-    for (double rollDeg : rollCandidatesDeg) {
-        for (int dy = -maxDy; dy <= maxDy; dy += 2) {
-            for (int dx = minDx; dx <= maxDx; dx += 2) {
-                double sc = -1e9;
-                if (evalPose(dx, dy, rollDeg, sc) && sc > bestScore) {
-                    bestScore = sc;
-                    bestDx = dx;
-                    bestDy = dy;
-                    bestRollDeg = rollDeg;
-                }
-            }
-        }
-    }
-
-    // 1-grid-unit refinement
-    int fineDx = bestDx;
-    int fineDy = bestDy;
-    for (int ddy = -2; ddy <= 2; ++ddy) {
-        for (int ddx = -2; ddx <= 2; ++ddx) {
-            double sc = -1e9;
-            if (evalPose(bestDx + ddx, bestDy + ddy, bestRollDeg, sc) && sc > bestScore) {
-                bestScore = sc;
-                fineDx = bestDx + ddx;
-                fineDy = bestDy + ddy;
-            }
-        }
-    }
-
-    outRelDx = static_cast<double>(fineDx * step);
-    outRelDy = static_cast<double>(fineDy * step);
-    outRelRollRad = bestRollDeg * 3.14159265358979323846 / 180.0;
-}
-
-// Pure luminance-only exposure compensation: never shifts R/G/B ratios (eliminates green/color casts).
-void computeExposureBalance(std::vector<FrameData>& frames, float strength) {
-    if (frames.empty()) return;
-    for (auto& f : frames) {
-        f.gain = 1.0;
-    }
-    const double s = clamp01(strength);
-    if (s <= 1e-4) return;
-
-    for (size_t i = 1; i < frames.size(); ++i) {
-        const FrameData& prev = frames[i - 1];
-        FrameData& cur = frames[i];
-
-        double sumPrevL = 0.0;
-        double sumCurL = 0.0;
-        int samples = 0;
-
-        int stripW = std::max(12, std::min(prev.width, cur.width) / 5);
-        int h = std::min(prev.height, cur.height);
-        for (int y = 0; y < h; y += 4) {
-            for (int x = 0; x < stripW; x += 4) {
-                int px = std::min(prev.width - 1, (prev.width - stripW) + x);
-                int cx = std::min(cur.width - 1, x);
-                size_t idxP = (static_cast<size_t>(y) * prev.width + px) * 3;
-                size_t idxC = (static_cast<size_t>(y) * cur.width + cx) * 3;
-
-                double lp = 0.2126 * (prev.rgb16[idxP + 0] / 65535.0)
-                          + 0.7152 * (prev.rgb16[idxP + 1] / 65535.0)
-                          + 0.0722 * (prev.rgb16[idxP + 2] / 65535.0);
-                double lc = 0.2126 * (cur.rgb16[idxC + 0] / 65535.0)
-                          + 0.7152 * (cur.rgb16[idxC + 1] / 65535.0)
-                          + 0.0722 * (cur.rgb16[idxC + 2] / 65535.0);
-
-                if (lp < 0.04 || lc < 0.04 || lp > 0.95 || lc > 0.95) continue;
-                sumPrevL += lp;
-                sumCurL += lc;
-                ++samples;
-            }
-        }
-
-        if (samples > 16) {
-            double ratio = std::clamp(sumPrevL / std::max(1e-5, sumCurL), 0.88, 1.14);
-            double targetGain = 1.0 + s * (ratio - 1.0);
-            cur.gain = std::clamp(prev.gain * targetGain, 0.82, 1.22);
-        }
-    }
-}
-
-bool write16BitDisplayP3Png(
-        const std::string& outPath,
-        uint32_t width,
-        uint32_t height,
-        const std::vector<uint16_t>& rgb16Interleaved,
-        std::string& outDetail) {
-    if (width == 0 || height == 0 || rgb16Interleaved.size() != static_cast<size_t>(width) * height * 3) {
-        outDetail = "invalid buffer dimensions";
-        return false;
-    }
-
-    errno = 0;
-    FILE* fp = std::fopen(outPath.c_str(), "wb");
-    if (!fp) {
-        int err = errno;
-        outDetail = std::string("fopen failed: ") + std::strerror(err);
-        return false;
-    }
-
-    PngErrorContext errCtx;
-    png_structp png_ptr = png_create_write_struct(
-            PNG_LIBPNG_VER_STRING,
-            &errCtx,
-            onPngError,
-            onPngWarning);
-    if (!png_ptr) {
-        std::fclose(fp);
-        outDetail = "png_create_write_struct failed";
-        return false;
-    }
-
-    png_infop info_ptr = png_create_info_struct(png_ptr);
-    if (!info_ptr) {
-        png_destroy_write_struct(&png_ptr, nullptr);
-        std::fclose(fp);
-        outDetail = "png_create_info_struct failed";
-        return false;
-    }
-
-    if (setjmp(png_jmpbuf(png_ptr))) {
-        outDetail = errCtx.lastError.empty() ? "libpng longjmp error" : errCtx.lastError;
-        png_destroy_write_struct(&png_ptr, &info_ptr);
-        std::fclose(fp);
-        return false;
-    }
-
-    png_init_io(png_ptr, fp);
-    png_set_compression_level(png_ptr, 6);
-    png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_ALL_FILTERS);
-
-    png_set_IHDR(
-            png_ptr,
-            info_ptr,
-            width,
-            height,
-            16,
-            PNG_COLOR_TYPE_RGB,
-            PNG_INTERLACE_NONE,
-            PNG_COMPRESSION_TYPE_DEFAULT,
-            PNG_FILTER_TYPE_DEFAULT);
-
-    png_set_cHRM(
-            png_ptr,
-            info_ptr,
-            0.3127, 0.3290,
-            0.6800, 0.3200,
-            0.2650, 0.6900,
-            0.1500, 0.0600);
-
-    png_write_info(png_ptr, info_ptr);
-    png_set_swap(png_ptr);
-
-    const size_t rowSamples = static_cast<size_t>(width) * 3;
-    for (uint32_t y = 0; y < height; ++y) {
-        const png_byte* rowPtr = reinterpret_cast<const png_byte*>(
-                &rgb16Interleaved[static_cast<size_t>(y) * rowSamples]);
-        png_write_row(png_ptr, rowPtr);
-    }
-
-    png_write_end(png_ptr, info_ptr);
-    png_destroy_write_struct(&png_ptr, &info_ptr);
-    std::fclose(fp);
-
-    outDetail = "16-bit RGB Display P3 cHRM (luminance-neutral)";
-    return true;
-}
-
-} // namespace
-
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_stitchp3_pano_MainActivity_nativePipelineStatus(
-        JNIEnv* env,
-        jobject /* thiz */) {
-    LOGI("StitchP3 native core initialized (libpng %s)", PNG_LIBPNG_VER_STRING);
-    std::string status = std::string("16-bit Display P3 Engine (libpng ") + PNG_LIBPNG_VER_STRING + ") | Max 1000 MP";
-    return env->NewStringUTF(status.c_str());
-}
-
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_stitchp3_pano_MainActivity_nativeWriteTestPatternP3Png(
-        JNIEnv* env,
-        jobject /* thiz */,
-        jstring outPathJstr) {
-    const char* cPath = env->GetStringUTFChars(outPathJstr, nullptr);
-    std::string outPath(cPath ? cPath : "");
-    env->ReleaseStringUTFChars(outPathJstr, cPath);
-
-    const uint32_t width = 512;
-    const uint32_t height = 256;
-    std::vector<uint16_t> pixels(static_cast<size_t>(width) * height * 3);
-
-    for (uint32_t y = 0; y < height; ++y) {
-        double v = static_cast<double>(y) / static_cast<double>(height - 1);
-        for (uint32_t x = 0; x < width; ++x) {
-            double u = static_cast<double>(x) / static_cast<double>(width - 1);
-            double r = u;
-            double g = 1.0 - std::abs(u - v);
-            double b = v;
-            size_t idx = (static_cast<size_t>(y) * width + x) * 3;
-            pixels[idx + 0] = toUint16(r);
-            pixels[idx + 1] = toUint16(g);
-            pixels[idx + 2] = toUint16(b);
-        }
-    }
-
-    std::string detail;
-    bool ok = write16BitDisplayP3Png(outPath, width, height, pixels, detail);
-    std::string result = ok
-        ? ("EXPORTED 16-BIT P3 PNG (" + detail + ") -> " + outPath)
-        : ("FAILED (" + detail + ") -> " + outPath);
-    return env->NewStringUTF(result.c_str());
-}
-
-extern "C"
-JNIEXPORT jstring JNICALL
+extern "C" JNIEXPORT jstring JNICALL
 Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
-        JNIEnv* env,
-        jobject /* thiz */,
-        jintArray widthsArr,
-        jintArray heightsArr,
-        jobjectArray rgb16BuffersArr,
-        jint projectionMode,
-        jfloat blendingStrength,
-        jfloat exposureBalanceStrength,
-        jboolean antiGhosting,
-        jboolean autoStraighten,
-        jboolean autoCrop,
-        jboolean autoLensCalib,
-        jint maxMegapixels,
-        jstring outPathJstr) {
-    const jsize frameCount = env->GetArrayLength(widthsArr);
-    if (frameCount < 2) {
-        return env->NewStringUTF("ERROR // AT LEAST 2 FRAMES REQUIRED FOR STITCHING");
-    }
-
-    const char* cPath = env->GetStringUTFChars(outPathJstr, nullptr);
-    std::string outPath(cPath ? cPath : "");
-    env->ReleaseStringUTFChars(outPathJstr, cPath);
-
-    jint* wPtr = env->GetIntArrayElements(widthsArr, nullptr);
-    jint* hPtr = env->GetIntArrayElements(heightsArr, nullptr);
-
-    std::vector<FrameData> frames(static_cast<size_t>(frameCount));
-    for (jsize i = 0; i < frameCount; ++i) {
-        frames[i].width = wPtr[i];
-        frames[i].height = hPtr[i];
-        jintArray bufArr = static_cast<jintArray>(env->GetObjectArrayElement(rgb16BuffersArr, i));
-        jsize len = env->GetArrayLength(bufArr);
-        jint* rawBuf = env->GetIntArrayElements(bufArr, nullptr);
-
-        size_t expected = static_cast<size_t>(frames[i].width) * frames[i].height * 3;
-        frames[i].rgb16.resize(expected, 0);
-        for (size_t k = 0; k < expected && static_cast<jsize>(k) < len; ++k) {
-            frames[i].rgb16[k] = static_cast<uint16_t>(std::clamp(rawBuf[k], 0, 65535));
+        JNIEnv* env, jobject, jintArray ws, jintArray hs, jobjectArray bufs, jint projection,
+        jfloat blend, jfloat exposure, jboolean seams, jboolean straighten, jboolean autoCrop,
+        jboolean /*lensCalib*/, jint /*maxMp*/, jstring outPath) {
+    try {
+        std::vector<cv::Mat> imgs;
+        for (jsize i = 0; i < env->GetArrayLength(ws); ++i) {
+            jint w, h; env->GetIntArrayRegion(ws, i, 1, &w); env->GetIntArrayRegion(hs, i, 1, &h);
+            auto a = static_cast<jintArray>(env->GetObjectArrayElement(bufs, i));
+            cv::Mat m(h, w, CV_8UC3);
+            std::vector<jint> row(w * 3);
+            for (int y = 0; y < h; ++y) {
+                env->GetIntArrayRegion(a, y * w * 3, w * 3, row.data());
+                for (int x = 0; x < w; ++x)
+                    m.at<cv::Vec3b>(y, x) = cv::Vec3b(row[x*3+2] >> 8, row[x*3+1] >> 8, row[x*3] >> 8);
+            }
+            env->DeleteLocalRef(a);
+            imgs.push_back(m);
         }
+        auto st = cv::Stitcher::create(cv::Stitcher::PANORAMA);
+        st->setFeaturesFinder(cv::SIFT::create(6000));
+        st->setRegistrationResol(1.0);
+        st->setCompositingResol(cv::Stitcher::ORIG_RESOL);
+        st->setWaveCorrection(straighten);
+        if (seams) st->setSeamFinder(cv::makePtr<cv::detail::GraphCutSeamFinder>("COST_COLOR_GRAD"));
+        else st->setSeamFinder(cv::makePtr<cv::detail::NoSeamFinder>());
+        if (exposure > 0.01f) st->setExposureCompensator(cv::makePtr<cv::detail::BlocksGainCompensator>());
+        else st->setExposureCompensator(cv::makePtr<cv::detail::NoExposureCompensator>());
+        st->setBlender(cv::makePtr<cv::detail::MultiBandBlender>(false, 1 + int(std::lround(blend * 5))));
 
-        env->ReleaseIntArrayElements(bufArr, rawBuf, JNI_ABORT);
-        env->DeleteLocalRef(bufArr);
-    }
+        if (st->estimateTransform(imgs) != cv::Stitcher::OK)
+            return env->NewStringUTF("FAILED // NOT ENOUGH MATCHING DETAIL OR OVERLAP");
 
-    env->ReleaseIntArrayElements(widthsArr, wPtr, JNI_ABORT);
-    env->ReleaseIntArrayElements(heightsArr, hPtr, JNI_ABORT);
-
-    StitchParams params;
-    params.projectionMode = projectionMode;
-    params.blendingStrength = blendingStrength;
-    params.exposureBalanceStrength = exposureBalanceStrength;
-    params.antiGhosting = (antiGhosting == JNI_TRUE);
-    params.autoStraighten = (autoStraighten == JNI_TRUE);
-    params.autoCrop = (autoCrop == JNI_TRUE);
-    params.autoLensCalib = (autoLensCalib == JNI_TRUE);
-    params.maxMegapixels = std::clamp(maxMegapixels, 50, 1000);
-
-    frames[0].offsetX = 0.0;
-    frames[0].offsetY = 0.0;
-    frames[0].rollRad = 0.0;
-
-    for (size_t i = 1; i < frames.size(); ++i) {
-        double dx = 0.0, dy = 0.0, relRoll = 0.0;
-        estimateRelativePose(frames[i - 1], frames[i], params.autoLensCalib, dx, dy, relRoll);
-        frames[i].offsetX = frames[i - 1].offsetX + dx;
-        frames[i].offsetY = frames[i - 1].offsetY + dy;
-        frames[i].rollRad = params.autoStraighten ? std::clamp(frames[i - 1].rollRad + relRoll, -0.04, 0.04) : 0.0;
-    }
-
-    computeExposureBalance(frames, params.exposureBalanceStrength);
-
-    int activeProj = params.projectionMode;
-    if (activeProj == 0) {
-        activeProj = (frames.size() >= 3) ? 2 : 3;
-    }
-
-    double minX = 0.0, minY = 0.0;
-    double maxX = static_cast<double>(frames[0].width);
-    double maxY = static_cast<double>(frames[0].height);
-    for (const auto& f : frames) {
-        minX = std::min(minX, f.offsetX);
-        minY = std::min(minY, f.offsetY);
-        maxX = std::max(maxX, f.offsetX + f.width);
-        maxY = std::max(maxY, f.offsetY + f.height);
-    }
-
-    double rawW = std::max(64.0, maxX - minX);
-    double rawH = std::max(64.0, maxY - minY);
-
-    const double userMaxPixels = static_cast<double>(params.maxMegapixels) * 1e6;
-    const double safeMobilePixels = 48.0 * 1e6;
-    const double targetPixels = std::min(userMaxPixels, safeMobilePixels);
-    const double currentPixels = rawW * rawH;
-    double scale = 1.0;
-    if (currentPixels > targetPixels) {
-        scale = std::sqrt(targetPixels / currentPixels);
-    }
-
-    int outW = std::max(64, static_cast<int>(std::round(rawW * scale)));
-    int outH = std::max(64, static_cast<int>(std::round(rawH * scale)));
-
-    std::vector<double> accR(static_cast<size_t>(outW) * outH, 0.0);
-    std::vector<double> accG(static_cast<size_t>(outW) * outH, 0.0);
-    std::vector<double> accB(static_cast<size_t>(outW) * outH, 0.0);
-    std::vector<double> accW(static_cast<size_t>(outW) * outH, 0.0);
-    std::vector<int> coverCount(static_cast<size_t>(outW) * outH, 0);
-
-    const double blendFactor = clamp01(params.blendingStrength);
-    const double invScale = (scale > 0.0) ? (1.0 / scale) : 1.0;
-
-    for (size_t idxF = 0; idxF < frames.size(); ++idxF) {
-        const auto& f = frames[idxF];
-        const double cx = f.width * 0.5;
-        const double cy = f.height * 0.5;
-        const double cosR = std::cos(-f.rollRad);
-        const double sinR = std::sin(-f.rollRad);
-
-        int fx0 = std::max(0, static_cast<int>(std::floor((f.offsetX - minX) * scale)) - 2);
-        int fy0 = std::max(0, static_cast<int>(std::floor((f.offsetY - minY) * scale)) - 2);
-        int fx1 = std::min(outW - 1, static_cast<int>(std::ceil((f.offsetX + f.width - minX) * scale)) + 2);
-        int fy1 = std::min(outH - 1, static_cast<int>(std::ceil((f.offsetY + f.height - minY) * scale)) + 2);
-
-        for (int py = fy0; py <= fy1; ++py) {
-            double panY = minY + py * invScale;
-            for (int px = fx0; px <= fx1; ++px) {
-                double panX = minX + px * invScale;
-
-                double lx = panX - f.offsetX;
-                double ly = panY - f.offsetY;
-
-                if (params.autoStraighten && std::abs(f.rollRad) > 1e-5) {
-                    double dx = lx - cx;
-                    double dy = ly - cy;
-                    lx = cx + dx * cosR - dy * sinR;
-                    ly = cy + dx * sinR + dy * cosR;
-                }
-
-                if (activeProj == 2 && f.width > 1) {
-                    double focal = std::max(1.0, f.width * 1.8);
-                    double theta = std::clamp((lx - cx) / focal, -0.35, 0.35);
-                    lx = cx + focal * std::tan(theta * 0.45);
-                } else if (activeProj == 1 && f.width > 1 && f.height > 1) {
-                    double nx = std::clamp((lx - cx) / cx, -1.0, 1.0);
-                    double ny = std::clamp((ly - cy) / cy, -1.0, 1.0);
-                    lx = cx + std::sin(nx * 0.3) * cx;
-                    ly = cy + std::sin(ny * 0.18) * cy;
-                }
-
-                double r = 0.0, g = 0.0, b = 0.0;
-                bool valid = false;
-                sampleFrameBilinear(f, lx, ly, params.autoLensCalib, r, g, b, valid);
-                if (!valid) continue;
-
-                double uNorm = (f.width > 1) ? (lx / (f.width - 1)) : 0.5;
-                double vNorm = (f.height > 1) ? (ly / (f.height - 1)) : 0.5;
-                double edgeX = std::max(0.0, std::min(uNorm, 1.0 - uNorm) * 2.0);
-                double edgeY = std::max(0.0, std::min(vNorm, 1.0 - vNorm) * 2.0);
-                double feather = std::clamp(std::min(edgeX, edgeY), 0.02, 1.0);
-
-                double weight = 1.0;
-                if (blendFactor > 0.01) {
-                    double exponent = params.antiGhosting ? (3.2 * blendFactor + 0.6) : (1.2 * blendFactor + 0.2);
-                    weight = std::pow(feather, exponent) + 1e-5;
-                }
-
-                size_t pIdx = static_cast<size_t>(py) * outW + px;
-                accR[pIdx] += r * f.gain * weight;
-                accG[pIdx] += g * f.gain * weight;
-                accB[pIdx] += b * f.gain * weight;
-                accW[pIdx] += weight;
-                coverCount[pIdx] += 1;
+        if (projection == 0) {   // flat for narrow views, spherical for wide ones
+            double widest = 0;
+            for (auto& a : st->cameras()) for (auto& b : st->cameras()) {
+                cv::Mat ra, rb; a.R.convertTo(ra, CV_64F); b.R.convertTo(rb, CV_64F);
+                widest = std::max(widest, std::acos(std::clamp(ra.col(2).dot(rb.col(2)), -1.0, 1.0)));
             }
+            projection = widest < 0.6 ? 3 : 1;
         }
+        if (projection == 3) st->setWarper(cv::makePtr<cv::PlaneWarper>());
+        else if (projection == 2) st->setWarper(cv::makePtr<cv::CylindricalWarper>());
+        else st->setWarper(cv::makePtr<cv::SphericalWarper>());
+
+        cv::Mat pano;
+        if (st->composePanorama(pano) != cv::Stitcher::OK) return env->NewStringUTF("FAILED // COMPOSE");
+        if (pano.depth() != CV_8U) pano.convertTo(pano, CV_8U);
+        if (autoCrop) pano = pano(innerCrop(st->resultMask().getMat(cv::ACCESS_READ))).clone();
+        if (!writeP3Png(str(env, outPath), pano)) return env->NewStringUTF("FAILED // PNG WRITE");
+        std::string msg = "STITCHED " + std::to_string(pano.cols) + "x" + std::to_string(pano.rows)
+                + " (" + std::to_string(st->component().size()) + " FRAMES USED)";
+        return env->NewStringUTF(msg.c_str());
+    } catch (const std::exception& e) {
+        return env->NewStringUTF((std::string("FAILED // ") + e.what()).c_str());
     }
-
-    int cropX0 = 0, cropY0 = 0, cropX1 = outW - 1, cropY1 = outH - 1;
-    if (params.autoCrop) {
-        auto rowHasGap = [&](int y) {
-            int covered = 0;
-            for (int x = 0; x < outW; ++x) {
-                if (coverCount[static_cast<size_t>(y) * outW + x] > 0) ++covered;
-            }
-            return covered < (outW * 92) / 100;
-        };
-        auto colHasGap = [&](int x) {
-            int covered = 0;
-            for (int y = 0; y < outH; ++y) {
-                if (coverCount[static_cast<size_t>(y) * outW + x] > 0) ++covered;
-            }
-            return covered < (outH * 92) / 100;
-        };
-
-        while (cropY0 < cropY1 && rowHasGap(cropY0)) ++cropY0;
-        while (cropY1 > cropY0 && rowHasGap(cropY1)) --cropY1;
-        while (cropX0 < cropX1 && colHasGap(cropX0)) ++cropX0;
-        while (cropX1 > cropX0 && colHasGap(cropX1)) --cropX1;
-    }
-
-    const uint32_t finalW = static_cast<uint32_t>(std::max(1, cropX1 - cropX0 + 1));
-    const uint32_t finalH = static_cast<uint32_t>(std::max(1, cropY1 - cropY0 + 1));
-
-    std::vector<uint16_t> outPixels(static_cast<size_t>(finalW) * finalH * 3, 0);
-    for (uint32_t y = 0; y < finalH; ++y) {
-        int sy = cropY0 + static_cast<int>(y);
-        for (uint32_t x = 0; x < finalW; ++x) {
-            int sx = cropX0 + static_cast<int>(x);
-            size_t srcIdx = static_cast<size_t>(sy) * outW + sx;
-            size_t dstIdx = (static_cast<size_t>(y) * finalW + x) * 3;
-            double w = accW[srcIdx];
-            if (w > 1e-6) {
-                outPixels[dstIdx + 0] = toUint16(accR[srcIdx] / w);
-                outPixels[dstIdx + 1] = toUint16(accG[srcIdx] / w);
-                outPixels[dstIdx + 2] = toUint16(accB[srcIdx] / w);
-            } else {
-                outPixels[dstIdx + 0] = 0;
-                outPixels[dstIdx + 1] = 0;
-                outPixels[dstIdx + 2] = 0;
-            }
-        }
-    }
-
-    std::string detail;
-    bool ok = write16BitDisplayP3Png(outPath, finalW, finalH, outPixels, detail);
-    if (!ok) {
-        return env->NewStringUTF(("FAILED (" + detail + ") -> " + outPath).c_str());
-    }
-
-    char msg[512];
-    std::snprintf(
-            msg,
-            sizeof(msg),
-            "STITCHED %ux%u (CAP %dMP) 16-BIT P3 PNG -> %s",
-            finalW,
-            finalH,
-            params.maxMegapixels,
-            outPath.c_str());
-    return env->NewStringUTF(msg);
 }

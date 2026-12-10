@@ -55,6 +55,12 @@ jobs:
           rm -rf app/src/main/cpp/third_party/libpng
           mv /tmp/libpng-1.6.44 app/src/main/cpp/third_party/libpng
 
+      - name: Fetch OpenCV Android SDK
+        run: |
+          curl -fsSL https://github.com/opencv/opencv/releases/download/4.13.0/opencv-4.13.0-android-sdk.zip -o /tmp/ocv.zip
+          unzip -q /tmp/ocv.zip -d /tmp
+          echo "OPENCV_ANDROID_SDK=/tmp/OpenCV-android-sdk" >> "$GITHUB_ENV"
+
       - name: Generate gradlew if absent
         run: |
           if [ ! -f ./gradlew ]; then
