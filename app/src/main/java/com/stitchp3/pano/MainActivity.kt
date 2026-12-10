@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.io.File
 import kotlin.math.roundToInt
 
 enum class ProjectionMode(val label: String) {
@@ -40,10 +41,12 @@ class MainActivity : ComponentActivity() {
     }
 
     external fun nativePipelineStatus(): String
+    external fun nativeWriteTestPatternP3Png(outPath: String): String
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val engineStatus = nativePipelineStatus()
+        val exportDir = getExternalFilesDir(null) ?: filesDir
 
         setContent {
             val darkScheme = darkColorScheme(
@@ -61,7 +64,11 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = Color.Black
                 ) {
-                    StitchP3Screen(engineStatus = engineStatus)
+                    StitchP3Screen(
+                        engineStatus = engineStatus,
+                        exportDir = exportDir,
+                        onExportTestP3 = { path -> nativeWriteTestPatternP3Png(path) }
+                    )
                 }
             }
         }
@@ -69,7 +76,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun StitchP3Screen(engineStatus: String) {
+fun StitchP3Screen(
+    engineStatus: String,
+    exportDir: File,
+    onExportTestP3: (String) -> String
+) {
     var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var projection by remember { mutableStateOf(ProjectionMode.AUTO) }
     var blendingStrength by remember { mutableFloatStateOf(0.85f) }
@@ -79,7 +90,7 @@ fun StitchP3Screen(engineStatus: String) {
     var autoCrop by remember { mutableStateOf(true) }
     var autoLensCalib by remember { mutableStateOf(true) }
     var maxMegapixels by remember { mutableFloatStateOf(1000f) }
-    var statusLog by remember { mutableStateOf("READY // SELECT 2+ OVERLAPPING FRAMES") }
+    var statusLog by remember { mutableStateOf("READY // SELECT 2+ FRAMES OR TEST 16-BIT P3 PNG") }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 64)
@@ -224,7 +235,7 @@ fun StitchP3Screen(engineStatus: String) {
             }
         }
 
-        // Sliders: Blending Strength, Exposure/Color Balance, Output Cap
+        // Sliders
         Surface(
             shape = RoundedCornerShape(8.dp),
             border = BorderStroke(1.dp, Color(0xFF262626)),
@@ -259,7 +270,7 @@ fun StitchP3Screen(engineStatus: String) {
             }
         }
 
-        // Toggles: Anti-Ghosting, Auto-Straighten, Auto-Crop, Auto-Lens Calibration
+        // Toggles
         Surface(
             shape = RoundedCornerShape(8.dp),
             border = BorderStroke(1.dp, Color(0xFF262626)),
@@ -283,26 +294,45 @@ fun StitchP3Screen(engineStatus: String) {
             }
         }
 
-        // Execute Stitch Button
+        // Action Buttons
         Button(
             onClick = {
-                statusLog = if (selectedUris.size < 2) {
-                    "ERROR // AT LEAST 2 OVERLAPPING IMAGES REQUIRED"
-                } else {
-                    "QUEUED ${selectedUris.size} FRAMES -> NATIVE 16-BIT P3 ENGINE (NEXT STEP: NATIVE STITCH + LIBPNG)"
-                }
+                val outFile = File(exportDir, "stitchp3_16bit_p3_test.png").absolutePath
+                statusLog = onExportTestP3(outFile)
             },
             shape = RoundedCornerShape(6.dp),
             colors = ButtonDefaults.buttonColors(
-                containerColor = if (selectedUris.size >= 2) Color.White else Color(0xFF1F1F1F),
-                contentColor = if (selectedUris.size >= 2) Color.Black else Color(0xFF777777)
+                containerColor = Color.White,
+                contentColor = Color.Black
             ),
             modifier = Modifier
                 .fillMaxWidth()
                 .height(50.dp)
         ) {
             Text(
-                text = "STITCH & EXPORT 16-BIT P3 PNG",
+                text = "VERIFY 16-BIT DISPLAY P3 PNG ENCODER",
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        OutlinedButton(
+            onClick = {
+                statusLog = if (selectedUris.size < 2) {
+                    "ERROR // SELECT 2+ IMAGES FOR STITCHING (STEP C NEXT)"
+                } else {
+                    "READY FOR STEP C STITCH ENGINE // ${selectedUris.size} FRAMES SELECTED"
+                }
+            },
+            shape = RoundedCornerShape(6.dp),
+            border = BorderStroke(1.dp, Color(0xFF3A3A3A)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+        ) {
+            Text(
+                text = "STITCH PANORAMA (STEP C)",
+                color = Color.White,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold
             )
