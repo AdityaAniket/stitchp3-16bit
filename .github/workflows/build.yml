@@ -18,15 +18,20 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK and NDK
+      - name: Configure Android SDK environment
         uses: android-actions/setup-android@v3
-        with:
-          api-level: 35
-          ndk-version: "27.2.12479018"
-          cmake-version: "3.22.1"
 
-      - name: Provision Gradle Wrapper if missing
-        uses: gradle/wrapper-validation-action@v3
+      - name: Ensure SDK platform, NDK, and CMake are installed
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "Using Android SDK at: $SDK_ROOT"
+          yes | sdkmanager --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          sdkmanager --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;27.2.12479018"
 
       - name: Generate gradlew if absent
         run: |
