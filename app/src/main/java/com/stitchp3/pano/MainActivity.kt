@@ -1,6 +1,11 @@
 package com.stitchp3.pano
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,14 +28,22 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
-enum class ProjectionMode(val label: String) {
-    AUTO("AUTO"),
-    EQUIRECTANGULAR("EQUIRECT"),
-    CYLINDRICAL("CYLINDRICAL"),
-    PLANAR("PLANAR")
+enum class ProjectionMode(val label: String, val nativeCode: Int) {
+    AUTO("AUTO", 0),
+    EQUIRECTANGULAR("EQUIRECT", 1),
+    CYLINDRICAL("CYLINDRICAL", 2),
+    PLANAR("PLANAR", 3)
 }
 
 class MainActivity : ComponentActivity() {
@@ -42,6 +55,20 @@ class MainActivity : ComponentActivity() {
 
     external fun nativePipelineStatus(): String
     external fun nativeWriteTestPatternP3Png(outPath: String): String
+    external fun nativeStitchPanorama(
+        widths: IntArray,
+        heights: IntArray,
+        rgb16Buffers: Array<IntArray>,
+        projectionMode: Int,
+        blendingStrength: Float,
+        exposureBalanceStrength: Float,
+        antiGhosting: Boolean,
+        autoStraighten: Boolean,
+        autoCrop: Boolean,
+        autoLensCalib: Boolean,
+        maxMegapixels: Int,
+        outPath: String
+    ): String
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,9 +92,15 @@ class MainActivity : ComponentActivity() {
                     color = Color.Black
                 ) {
                     StitchP3Screen(
+                        appContext = applicationContext,
                         engineStatus = engineStatus,
                         exportDir = exportDir,
-                        onExportTestP3 = { path -> nativeWriteTestPatternP3Png(path) }
+                        onExportTestP3 = { path -> nativeWriteTestPatternP3Png(path) },
+                        onStitchFrames = { w, h, bufs, proj, blend, expBal, seam, str, crop, lens, maxMp, outPath ->
+                            nativeStitchPanorama(
+                                w, h, bufs, proj, blend, expBal, seam, str, crop, lens, maxMp, outPath
+                            )
+                        }
                     )
                 }
             }
@@ -75,12 +108,82 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun decodeUriToRgb16Buffer(context: Context, uri: Uri, maxSidePx: Int = 2048): Triple<Int, Int, IntArray>? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        BitmapFactory.decodeStream(input, null, bounds)
+    }
+    val srcW = bounds.outWidth
+    val srcH = bounds.outHeight
+    if (srcW <= 0 || srcH <= 0) return null
+
+    var sampleSize = 1
+    while (max(srcW / sampleSize, srcH / sampleSize) > maxSidePx) {
+        sampleSize *= 2
+    }
+
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredColorSpace = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+        } else {
+            null
+        }
+    }
+
+    val bitmap: Bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
+        BitmapFactory.decodeStream(input, null, decodeOpts)
+    } ?: return null
+
+    val argbBitmap = if (bitmap.config == Bitmap.Config.ARGB_8888) {
+        bitmap
+    } else {
+        bitmap.copy(Bitmap.Config.ARGB_8888, false).also { bitmap.recycle() }
+    }
+
+    val w = argbBitmap.width
+    val h = argbBitmap.height
+    val argb = IntArray(w * h)
+    argbBitmap.getPixels(argb, 0, w, 0, 0, w, h)
+    argbBitmap.recycle()
+
+    // Expand 8-bit sRGB/DisplayP3 channel to 16-bit (0..65535) with exact bit replication
+    val rgb16 = IntArray(w * h * 3)
+    var dst = 0
+    for (i in 0 until (w * h)) {
+        val c = argb[i]
+        val r8 = (c ushr 16) and 0xFF
+        val g8 = (c ushr 8) and 0xFF
+        val b8 = c and 0xFF
+        rgb16[dst++] = (r8 shl 8) or r8
+        rgb16[dst++] = (g8 shl 8) or g8
+        rgb16[dst++] = (b8 shl 8) or b8
+    }
+    return Triple(w, h, rgb16)
+}
+
 @Composable
 fun StitchP3Screen(
+    appContext: Context,
     engineStatus: String,
     exportDir: File,
-    onExportTestP3: (String) -> String
+    onExportTestP3: (String) -> String,
+    onStitchFrames: (
+        IntArray,
+        IntArray,
+        Array<IntArray>,
+        Int,
+        Float,
+        Float,
+        Boolean,
+        Boolean,
+        Boolean,
+        Boolean,
+        Int,
+        String
+    ) -> String
 ) {
+    val scope = rememberCoroutineScope()
     var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var projection by remember { mutableStateOf(ProjectionMode.AUTO) }
     var blendingStrength by remember { mutableFloatStateOf(0.85f) }
@@ -90,7 +193,8 @@ fun StitchP3Screen(
     var autoCrop by remember { mutableStateOf(true) }
     var autoLensCalib by remember { mutableStateOf(true) }
     var maxMegapixels by remember { mutableFloatStateOf(1000f) }
-    var statusLog by remember { mutableStateOf("READY // SELECT 2+ FRAMES OR TEST 16-BIT P3 PNG") }
+    var isProcessing by remember { mutableStateOf(false) }
+    var statusLog by remember { mutableStateOf("READY // SELECT 2+ FRAMES TO STITCH 16-BIT P3 PNG") }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 64)
@@ -170,6 +274,7 @@ fun StitchP3Screen(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
                     },
+                    enabled = !isProcessing,
                     shape = RoundedCornerShape(6.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color.White,
@@ -215,7 +320,7 @@ fun StitchP3Screen(
                             color = if (selected) Color.White else Color.Black,
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable { projection = mode }
+                                .clickable(enabled = !isProcessing) { projection = mode }
                         ) {
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -294,12 +399,71 @@ fun StitchP3Screen(
             }
         }
 
-        // Action Buttons
+        if (isProcessing) {
+            LinearProgressIndicator(
+                color = Color.White,
+                trackColor = Color(0xFF222222),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        // Primary Stitch Action
         Button(
             onClick = {
-                val outFile = File(exportDir, "stitchp3_16bit_p3_test.png").absolutePath
-                statusLog = onExportTestP3(outFile)
+                val urisSnapshot = selectedUris
+                if (urisSnapshot.size < 2) {
+                    statusLog = "ERROR // SELECT AT LEAST 2 OVERLAPPING IMAGES"
+                    return@Button
+                }
+                isProcessing = true
+                statusLog = "DECODING & STITCHING ${urisSnapshot.size} FRAMES..."
+
+                val projCode = projection.nativeCode
+                val blendVal = blendingStrength
+                val expVal = exposureBalanceStrength
+                val seamVal = antiGhosting
+                val strVal = autoStraighten
+                val cropVal = autoCrop
+                val lensVal = autoLensCalib
+                val mpCapVal = maxMegapixels.roundToInt()
+
+                scope.launch {
+                    val result = withContext(Dispatchers.Default) {
+                        val perFrameCap = max(512, (sqrt(64.0 * 1e6 / urisSnapshot.size)).toInt())
+                        val decoded = urisSnapshot.mapNotNull { uri ->
+                            decodeUriToRgb16Buffer(appContext, uri, maxSidePx = perFrameCap)
+                        }
+                        if (decoded.size < 2) {
+                            return@withContext "ERROR // COULD NOT DECODE AT LEAST 2 IMAGES"
+                        }
+
+                        val widths = IntArray(decoded.size) { decoded[it].first }
+                        val heights = IntArray(decoded.size) { decoded[it].second }
+                        val bufs = Array(decoded.size) { decoded[it].third }
+
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                        val outFile = File(exportDir, "StitchP3_${stamp}_16bit.png").absolutePath
+
+                        onStitchFrames(
+                            widths,
+                            heights,
+                            bufs,
+                            projCode,
+                            blendVal,
+                            expVal,
+                            seamVal,
+                            strVal,
+                            cropVal,
+                            lensVal,
+                            mpCapVal,
+                            outFile
+                        )
+                    }
+                    statusLog = result
+                    isProcessing = false
+                }
             },
+            enabled = !isProcessing,
             shape = RoundedCornerShape(6.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = Color.White,
@@ -310,29 +474,29 @@ fun StitchP3Screen(
                 .height(50.dp)
         ) {
             Text(
-                text = "VERIFY 16-BIT DISPLAY P3 PNG ENCODER",
+                text = if (isProcessing) "STITCHING 16-BIT P3 PNG..." else "STITCH & EXPORT 16-BIT P3 PNG",
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold
             )
         }
 
+        // Secondary Encoder Verification Button
         OutlinedButton(
             onClick = {
-                statusLog = if (selectedUris.size < 2) {
-                    "ERROR // SELECT 2+ IMAGES FOR STITCHING (STEP C NEXT)"
-                } else {
-                    "READY FOR STEP C STITCH ENGINE // ${selectedUris.size} FRAMES SELECTED"
-                }
+                val outFile = File(exportDir, "stitchp3_16bit_p3_test.png").absolutePath
+                statusLog = onExportTestP3(outFile)
             },
+            enabled = !isProcessing,
             shape = RoundedCornerShape(6.dp),
             border = BorderStroke(1.dp, Color(0xFF3A3A3A)),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(46.dp)
+                .height(44.dp)
         ) {
             Text(
-                text = "STITCH PANORAMA (STEP C)",
+                text = "VERIFY 16-BIT P3 ENCODER (TEST SWEEP)",
                 color = Color.White,
+                fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold
             )
