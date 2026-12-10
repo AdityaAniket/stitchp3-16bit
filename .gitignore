@@ -1,0 +1,21 @@
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.o
+*.so
+*.a
+
+# Gradle files
+.gradle/
+build/
+**/build/
+local.properties
+
+# IDE / Termux temp files
+.idea/
+*.iml
+*.swp
+*~
