@@ -1,0 +1,56 @@
+name: Build StitchP3 (16-bit Display P3 PNG)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: 35
+          ndk-version: "27.2.12479018"
+          cmake-version: "3.22.1"
+
+      - name: Provision Gradle Wrapper if missing
+        uses: gradle/wrapper-validation-action@v3
+
+      - name: Generate gradlew if absent
+        run: |
+          if [ ! -f ./gradlew ]; then
+            gradle wrapper --gradle-version 8.11.1 --distribution-type bin
+          fi
+          chmod +x ./gradlew
+
+      - name: Cache Gradle & CMake
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            app/.cxx
+          key: stitchp3-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'app/src/main/cpp/CMakeLists.txt') }}
+          restore-keys: |
+            stitchp3-${{ runner.os }}-
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StitchP3-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
