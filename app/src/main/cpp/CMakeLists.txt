@@ -97,6 +97,6 @@ target_link_libraries(
 )
 
 set(OpenCV_DIR "$ENV{OPENCV_ANDROID_SDK}/sdk/native/jni")
-find_package(OpenCV REQUIRED COMPONENTS core imgproc features2d stitching)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs features2d stitching)
 target_include_directories(stitchp3_native PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(stitchp3_native PRIVATE ${OpenCV_LIBS})
