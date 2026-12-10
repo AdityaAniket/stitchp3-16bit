@@ -42,6 +42,19 @@ jobs:
             "cmake;3.22.1" \
             "ndk;27.2.12479018"
 
+      - name: Fetch zlib and libpng sources
+        run: |
+          mkdir -p app/src/main/cpp/third_party
+          curl -fsSL https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz -o /tmp/zlib.tar.gz
+          tar -xzf /tmp/zlib.tar.gz -C /tmp
+          rm -rf app/src/main/cpp/third_party/zlib
+          mv /tmp/zlib-1.3.1 app/src/main/cpp/third_party/zlib
+
+          curl -fsSL https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.44.tar.gz -o /tmp/libpng.tar.gz
+          tar -xzf /tmp/libpng.tar.gz -C /tmp
+          rm -rf app/src/main/cpp/third_party/libpng
+          mv /tmp/libpng-1.6.44 app/src/main/cpp/third_party/libpng
+
       - name: Generate gradlew if absent
         run: |
           if [ ! -f ./gradlew ]; then
