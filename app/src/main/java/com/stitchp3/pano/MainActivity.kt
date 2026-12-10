@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -30,6 +31,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -111,6 +113,21 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        else -> return bitmap
+    }
+    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also {
+        if (it !== bitmap) bitmap.recycle()
+    }
+}
+
 private fun publishPngToGallery(context: Context, sourceFile: File, displayName: String): Boolean {
     if (!sourceFile.exists() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
     val values = ContentValues().apply {
@@ -135,6 +152,17 @@ private fun publishPngToGallery(context: Context, sourceFile: File, displayName:
 }
 
 private fun decodeUriToRgb16Buffer(context: Context, uri: Uri, maxSidePx: Int = 2048): Triple<Int, Int, IntArray>? {
+    val orientation = try {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            ExifInterface(input).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    } catch (_: Exception) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.contentResolver.openInputStream(uri)?.use { input ->
         BitmapFactory.decodeStream(input, null, bounds)
@@ -157,14 +185,15 @@ private fun decodeUriToRgb16Buffer(context: Context, uri: Uri, maxSidePx: Int = 
         }
     }
 
-    val bitmap: Bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
+    val rawBitmap: Bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
         BitmapFactory.decodeStream(input, null, decodeOpts)
     } ?: return null
 
-    val argbBitmap = if (bitmap.config == Bitmap.Config.ARGB_8888) {
-        bitmap
+    val orientedBitmap = applyExifOrientation(rawBitmap, orientation)
+    val argbBitmap = if (orientedBitmap.config == Bitmap.Config.ARGB_8888) {
+        orientedBitmap
     } else {
-        bitmap.copy(Bitmap.Config.ARGB_8888, false).also { bitmap.recycle() }
+        orientedBitmap.copy(Bitmap.Config.ARGB_8888, false).also { orientedBitmap.recycle() }
     }
 
     val w = argbBitmap.width
