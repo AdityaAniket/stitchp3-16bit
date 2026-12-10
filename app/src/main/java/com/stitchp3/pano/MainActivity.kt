@@ -198,20 +198,17 @@ private fun decodeUriToRgb16Buffer(context: Context, uri: Uri, maxSidePx: Int = 
 
     val w = argbBitmap.width
     val h = argbBitmap.height
-    val argb = IntArray(w * h)
-    argbBitmap.getPixels(argb, 0, w, 0, 0, w, h)
+    // getPixels() converts to sRGB; copyPixelsToBuffer keeps the Display P3 values
+    val stride = argbBitmap.rowBytes
+    val buf = java.nio.ByteBuffer.allocate(stride * h)
+    argbBitmap.copyPixelsToBuffer(buf)
     argbBitmap.recycle()
-
+    val px = buf.array()
     val rgb16 = IntArray(w * h * 3)
     var dst = 0
-    for (i in 0 until (w * h)) {
-        val c = argb[i]
-        val r8 = (c ushr 16) and 0xFF
-        val g8 = (c ushr 8) and 0xFF
-        val b8 = c and 0xFF
-        rgb16[dst++] = (r8 shl 8) or r8
-        rgb16[dst++] = (g8 shl 8) or g8
-        rgb16[dst++] = (b8 shl 8) or b8
+    for (y in 0 until h) for (x in 0 until w) {
+        val i = y * stride + x * 4
+        for (c in 0..2) rgb16[dst++] = (px[i + c].toInt() and 0xFF) * 257
     }
     return Triple(w, h, rgb16)
 }
