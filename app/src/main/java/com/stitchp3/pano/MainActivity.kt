@@ -46,7 +46,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val engineStatus = nativePipelineStatus()
-        val exportDir = getExternalFilesDir(null) ?: filesDir
+        val exportDir = (getExternalFilesDir(null) ?: filesDir).apply { mkdirs() }
 
         setContent {
             val darkScheme = darkColorScheme(
