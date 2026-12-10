@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <png.h>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/features2d.hpp>
 #include <opencv2/stitching.hpp>
@@ -42,7 +43,6 @@ bool writeP3Png(const std::string& path, const cv::Mat& img) {
     return std::fclose(fp) == 0;
 }
 
-// Trim the emptiest edge until no uncovered pixels touch the border
 cv::Rect innerCrop(const cv::Mat& m) {
     cv::Rect r(0, 0, m.cols, m.rows);
     while (r.width > 16 && r.height > 16) {
@@ -64,53 +64,36 @@ std::string str(JNIEnv* env, jstring s) {
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_stitchp3_pano_MainActivity_nativePipelineStatus(JNIEnv* env, jobject) {
-    return env->NewStringUTF("OpenCV stitching | 16-bit P3 PNG");
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_stitchp3_pano_MainActivity_nativeWriteTestPatternP3Png(JNIEnv* env, jobject, jstring out) {
-    cv::Mat m(256, 512, CV_8UC3);
-    for (int y = 0; y < 256; ++y)
-        for (int x = 0; x < 512; ++x) m.at<cv::Vec3b>(y, x) = cv::Vec3b(y, 255 - std::abs(x / 2 - y), x / 2);
-    return env->NewStringUTF(writeP3Png(str(env, out), m) ? "EXPORTED TEST PNG" : "FAILED");
-}
-
-extern "C" JNIEXPORT jstring JNICALL
 Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
-        JNIEnv* env, jobject, jintArray ws, jintArray hs, jobjectArray bufs, jint projection,
-        jfloat blend, jfloat exposure, jboolean seams, jboolean straighten, jboolean autoCrop,
-        jboolean /*lensCalib*/, jint /*maxMp*/, jstring outPath) {
+        JNIEnv* env, jobject, jobjectArray paths, jint projection, jboolean autoCrop, jstring outPath) {
     try {
+        const jsize n = env->GetArrayLength(paths);
         std::vector<cv::Mat> imgs;
-        for (jsize i = 0; i < env->GetArrayLength(ws); ++i) {
-            jint w, h; env->GetIntArrayRegion(ws, i, 1, &w); env->GetIntArrayRegion(hs, i, 1, &h);
-            auto a = static_cast<jintArray>(env->GetObjectArrayElement(bufs, i));
-            cv::Mat m(h, w, CV_8UC3);
-            std::vector<jint> row(w * 3);
-            for (int y = 0; y < h; ++y) {
-                env->GetIntArrayRegion(a, y * w * 3, w * 3, row.data());
-                for (int x = 0; x < w; ++x)
-                    m.at<cv::Vec3b>(y, x) = cv::Vec3b(row[x*3+2] >> 8, row[x*3+1] >> 8, row[x*3] >> 8);
-            }
-            env->DeleteLocalRef(a);
-            imgs.push_back(m);
+        imgs.reserve(static_cast<size_t>(n));
+        for (jsize i = 0; i < n; ++i) {
+            auto js = static_cast<jstring>(env->GetObjectArrayElement(paths, i));
+            std::string p = str(env, js);
+            env->DeleteLocalRef(js);
+            cv::Mat m = cv::imread(p, cv::IMREAD_COLOR);
+            if (!m.empty()) imgs.push_back(m);
         }
+        if (imgs.size() < 2) {
+            return env->NewStringUTF("FAILED // COULD NOT LOAD AT LEAST 2 IMAGES");
+        }
+
         auto st = cv::Stitcher::create(cv::Stitcher::PANORAMA);
         st->setFeaturesFinder(cv::SIFT::create(6000));
         st->setRegistrationResol(1.0);
         st->setCompositingResol(cv::Stitcher::ORIG_RESOL);
-        st->setWaveCorrection(straighten);
-        if (seams) st->setSeamFinder(cv::makePtr<cv::detail::GraphCutSeamFinder>("COST_COLOR_GRAD"));
-        else st->setSeamFinder(cv::makePtr<cv::detail::NoSeamFinder>());
-        if (exposure > 0.01f) st->setExposureCompensator(cv::makePtr<cv::detail::BlocksGainCompensator>());
-        else st->setExposureCompensator(cv::makePtr<cv::detail::NoExposureCompensator>());
-        st->setBlender(cv::makePtr<cv::detail::MultiBandBlender>(false, 1 + int(std::lround(blend * 5))));
+        st->setWaveCorrection(true);
+        st->setSeamFinder(cv::makePtr<cv::detail::GraphCutSeamFinder>("COST_COLOR_GRAD"));
+        st->setExposureCompensator(cv::makePtr<cv::detail::BlocksGainCompensator>());
+        st->setBlender(cv::makePtr<cv::detail::MultiBandBlender>(false, 5));
 
         if (st->estimateTransform(imgs) != cv::Stitcher::OK)
             return env->NewStringUTF("FAILED // NOT ENOUGH MATCHING DETAIL OR OVERLAP");
 
-        if (projection == 0) {   // flat for narrow views, spherical for wide ones
+        if (projection == 0) {
             double widest = 0;
             for (auto& a : st->cameras()) for (auto& b : st->cameras()) {
                 cv::Mat ra, rb; a.R.convertTo(ra, CV_64F); b.R.convertTo(rb, CV_64F);
