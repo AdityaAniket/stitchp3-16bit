@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.max
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -39,31 +40,67 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // PNGs are copied byte for byte; other formats become Display P3 PNGs first
-    private fun toPng(uri: Uri, out: File) {
-        if (contentResolver.getType(uri) == "image/png") {
-            contentResolver.openInputStream(uri)!!.use { i -> out.outputStream().use { i.copyTo(it) } }
-        } else {
-            val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, _, _ ->
-                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                d.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.DISPLAY_P3))
+    private fun toPng(uri: Uri, out: File, maxDim: Int = 2560): Boolean {
+        val mime = contentResolver.getType(uri)
+        if (mime == "image/png") {
+            val len = contentResolver.openInputStream(uri)?.use { it.available() } ?: -1
+            if (len in 1..(12 * 1024 * 1024)) {
+                contentResolver.openInputStream(uri)?.use { i ->
+                    out.outputStream().use { o -> i.copyTo(o) }
+                }
+                if (out.exists() && out.length() > 0) return true
             }
-            out.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+
+        val source = ImageDecoder.createSource(contentResolver, uri)
+        val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.DISPLAY_P3))
+            val longest = max(info.size.width, info.size.height)
+            if (longest > maxDim && maxDim > 0) {
+                val scale = maxDim.toFloat() / longest.toFloat()
+                decoder.setTargetSize(
+                    max(1, (info.size.width * scale).toInt()),
+                    max(1, (info.size.height * scale).toInt())
+                )
+            }
+        }
+        return try {
+            out.outputStream().use { o -> bmp.compress(Bitmap.CompressFormat.PNG, 100, o) }
+            out.exists() && out.length() > 0
+        } finally {
             bmp.recycle()
         }
     }
 
-    private fun run(context: Context, uris: List<Uri>, projection: Int, crop: Boolean): String = try {
-        val inputs = uris.mapIndexed { i, uri -> File(cacheDir, "in$i.png").also { toPng(uri, it) } }
+    private fun run(context: Context, uris: List<Uri>, projection: Int, crop: Boolean): String {
+        val inputs = mutableListOf<File>()
         val name = "StitchP3_${System.currentTimeMillis()}.png"
         val out = File(cacheDir, name)
-        val msg = nativeStitchPanorama(inputs.map { it.absolutePath }.toTypedArray(), projection, crop, out.absolutePath)
-        if (msg.startsWith("STITCHED")) save(context, out, name)
-        inputs.forEach { it.delete() }
-        out.delete()
-        msg
-    } catch (t: Throwable) {
-        "FAILED // ${t.message}"
+        return try {
+            uris.forEachIndexed { i, uri ->
+                val f = File(cacheDir, "in$i.png")
+                if (toPng(uri, f)) inputs.add(f)
+            }
+            if (inputs.size < 2) {
+                return "FAILED // COULD NOT PREPARE AT LEAST 2 IMAGES"
+            }
+            val msg = nativeStitchPanorama(
+                inputs.map { it.absolutePath }.toTypedArray(),
+                projection,
+                crop,
+                out.absolutePath
+            )
+            if (msg.startsWith("STITCHED") && out.exists() && out.length() > 0) {
+                save(context, out, name)
+            }
+            msg
+        } catch (t: Throwable) {
+            "FAILED // ${t.javaClass.simpleName}: ${t.message}"
+        } finally {
+            inputs.forEach { it.delete() }
+            out.delete()
+        }
     }
 
     private fun save(context: Context, file: File, name: String) {
@@ -72,8 +109,11 @@ class MainActivity : ComponentActivity() {
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
             put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/StitchP3")
         }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
-        context.contentResolver.openOutputStream(uri)!!.use { o -> file.inputStream().use { it.copyTo(o) } }
+        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("MediaStore insert returned null")
+        val outStream = context.contentResolver.openOutputStream(uri)
+            ?: throw IllegalStateException("MediaStore openOutputStream returned null")
+        outStream.use { o -> file.inputStream().use { i -> i.copyTo(o) } }
     }
 
     @Composable

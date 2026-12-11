@@ -12,15 +12,17 @@
 #include <vector>
 
 namespace {
-// 8-bit BGR (Display P3 values) -> tagged 16-bit RGB PNG
 bool writeP3Png(const std::string& path, const cv::Mat& img) {
+    if (img.empty() || img.cols <= 0 || img.rows <= 0) return false;
     std::vector<png_byte> row(static_cast<size_t>(img.cols) * 6);
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
     png_infop info = png ? png_create_info_struct(png) : nullptr;
     if (!info || setjmp(png_jmpbuf(png))) {
-        png_destroy_write_struct(&png, &info); std::fclose(fp); return false;
+        png_destroy_write_struct(&png, &info);
+        std::fclose(fp);
+        return false;
     }
     png_init_io(png, fp);
     png_set_IHDR(png, info, img.cols, img.rows, 16, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
@@ -29,7 +31,7 @@ bool writeP3Png(const std::string& path, const cv::Mat& img) {
     png_set_cHRM(png, info, .3127, .329, .68, .32, .265, .69, .15, .06);
     png_write_info(png, info);
     const png_byte name[5] = {'c','I','C','P',0};
-    const png_byte p3[4] = {12, 13, 0, 1};   // P3 primaries, sRGB curve, RGB, full range
+    const png_byte p3[4] = {12, 13, 0, 1};
     png_write_chunk(png, name, p3, 4);
     for (int y = 0; y < img.rows; ++y) {
         const cv::Vec3b* s = img.ptr<cv::Vec3b>(y);
@@ -44,6 +46,7 @@ bool writeP3Png(const std::string& path, const cv::Mat& img) {
 }
 
 cv::Rect innerCrop(const cv::Mat& m) {
+    if (m.empty() || m.cols <= 16 || m.rows <= 16) return cv::Rect(0, 0, m.cols, m.rows);
     cv::Rect r(0, 0, m.cols, m.rows);
     while (r.width > 16 && r.height > 16) {
         auto gap = [&](cv::Rect e) { return 1.0 - double(cv::countNonZero(m(e))) / e.area(); };
@@ -58,8 +61,11 @@ cv::Rect innerCrop(const cv::Mat& m) {
 }
 
 std::string str(JNIEnv* env, jstring s) {
+    if (!s) return {};
     const char* c = env->GetStringUTFChars(s, nullptr);
-    std::string out(c); env->ReleaseStringUTFChars(s, c); return out;
+    std::string out(c ? c : "");
+    if (c) env->ReleaseStringUTFChars(s, c);
+    return out;
 }
 }
 
@@ -75,40 +81,50 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             std::string p = str(env, js);
             env->DeleteLocalRef(js);
             cv::Mat m = cv::imread(p, cv::IMREAD_COLOR);
-            if (!m.empty()) imgs.push_back(m);
+            if (!m.empty()) {
+                if (m.depth() != CV_8U) m.convertTo(m, CV_8U, 1.0 / 256.0);
+                imgs.push_back(m);
+            }
         }
         if (imgs.size() < 2) {
             return env->NewStringUTF("FAILED // COULD NOT LOAD AT LEAST 2 IMAGES");
         }
 
         auto st = cv::Stitcher::create(cv::Stitcher::PANORAMA);
-        st->setFeaturesFinder(cv::SIFT::create(6000));
-        st->setRegistrationResol(1.0);
+        st->setFeaturesFinder(cv::SIFT::create(4000));
+        st->setRegistrationResol(0.6);
         st->setCompositingResol(cv::Stitcher::ORIG_RESOL);
         st->setWaveCorrection(true);
         st->setSeamFinder(cv::makePtr<cv::detail::GraphCutSeamFinder>("COST_COLOR_GRAD"));
         st->setExposureCompensator(cv::makePtr<cv::detail::BlocksGainCompensator>());
-        st->setBlender(cv::makePtr<cv::detail::MultiBandBlender>(false, 5));
+        st->setBlender(cv::makePtr<cv::detail::MultiBandBlender>(false, 4));
 
         if (st->estimateTransform(imgs) != cv::Stitcher::OK)
             return env->NewStringUTF("FAILED // NOT ENOUGH MATCHING DETAIL OR OVERLAP");
 
-        if (projection == 0) {
+        int proj = projection;
+        if (proj == 0) {
             double widest = 0;
             for (auto& a : st->cameras()) for (auto& b : st->cameras()) {
                 cv::Mat ra, rb; a.R.convertTo(ra, CV_64F); b.R.convertTo(rb, CV_64F);
                 widest = std::max(widest, std::acos(std::clamp(ra.col(2).dot(rb.col(2)), -1.0, 1.0)));
             }
-            projection = widest < 0.6 ? 3 : 1;
+            proj = widest < 0.6 ? 3 : 1;
         }
-        if (projection == 3) st->setWarper(cv::makePtr<cv::PlaneWarper>());
-        else if (projection == 2) st->setWarper(cv::makePtr<cv::CylindricalWarper>());
+        if (proj == 3) st->setWarper(cv::makePtr<cv::PlaneWarper>());
+        else if (proj == 2) st->setWarper(cv::makePtr<cv::CylindricalWarper>());
         else st->setWarper(cv::makePtr<cv::SphericalWarper>());
 
         cv::Mat pano;
-        if (st->composePanorama(pano) != cv::Stitcher::OK) return env->NewStringUTF("FAILED // COMPOSE");
+        cv::Stitcher::Status status = st->composePanorama(imgs, pano);
+        imgs.clear();
+        if (status != cv::Stitcher::OK) return env->NewStringUTF("FAILED // COMPOSE");
         if (pano.depth() != CV_8U) pano.convertTo(pano, CV_8U);
-        if (autoCrop) pano = pano(innerCrop(st->resultMask().getMat(cv::ACCESS_READ))).clone();
+        if (autoCrop) {
+            cv::Mat mask = st->resultMask().getMat(cv::ACCESS_READ);
+            cv::Rect roi = innerCrop(mask);
+            if (roi.width > 0 && roi.height > 0) pano = pano(roi).clone();
+        }
         if (!writeP3Png(str(env, outPath), pano)) return env->NewStringUTF("FAILED // PNG WRITE");
         std::string msg = "STITCHED " + std::to_string(pano.cols) + "x" + std::to_string(pano.rows)
                 + " (" + std::to_string(st->component().size()) + " FRAMES USED)";
