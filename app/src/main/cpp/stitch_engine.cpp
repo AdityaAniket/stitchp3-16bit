@@ -126,9 +126,9 @@ bool runBlend(
     try {
         cv::Ptr<cv::detail::Blender> blender;
         if (useMultiBand) {
-            blender = cv::makePtr<cv::detail::MultiBandBlender>(0, 3);
+            blender = cv::makePtr<cv::detail::MultiBandBlender>(0, 5);
         } else {
-            blender = cv::makePtr<cv::detail::FeatherBlender>(0.05f);
+            blender = cv::makePtr<cv::detail::FeatherBlender>(0.12f);
         }
         blender->prepare(dstRoi);
         for (size_t i = 0; i < imgsWarped.size(); ++i) {
@@ -137,9 +137,13 @@ bool runBlend(
             if (img8.empty() || mask8.empty() || img8.size() != mask8.size()) continue;
             if (mask8.channels() != 1) cv::cvtColor(mask8, mask8, cv::COLOR_BGR2GRAY);
             if (mask8.depth() != CV_8U) mask8.convertTo(mask8, CV_8U);
+
+            // Soften seam mask slightly so multi-band transitions don't leave a sharp cut line
+            cv::Mat softMask;
+            cv::GaussianBlur(mask8, softMask, cv::Size(15, 15), 0);
             cv::Mat w16;
             img8.convertTo(w16, CV_16SC3);
-            blender->feed(w16, mask8, corners[i]);
+            blender->feed(w16, softMask, corners[i]);
         }
         blender->blend(outResult, outMask);
         return !outResult.empty() && outResult.cols >= 128 && outResult.rows >= 128;
@@ -257,7 +261,6 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         double warpScale = 1.0;
         cv::Rect dstRoi;
 
-        // Shrink warpScale iteratively until projected ROI is strictly <= 24M pixels
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto warperCreator = makeWarperCreator(proj);
             cv::Ptr<cv::detail::RotationWarper> warper =
