@@ -4,6 +4,15 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/features2d.hpp>
 #include <opencv2/stitching.hpp>
+#include <opencv2/stitching/detail/autocalib.hpp>
+#include <opencv2/stitching/detail/blenders.hpp>
+#include <opencv2/stitching/detail/camera.hpp>
+#include <opencv2/stitching/detail/exposure_compensate.hpp>
+#include <opencv2/stitching/detail/matchers.hpp>
+#include <opencv2/stitching/detail/motion_estimators.hpp>
+#include <opencv2/stitching/detail/seam_finders.hpp>
+#include <opencv2/stitching/detail/timelapsers.hpp>
+#include <opencv2/stitching/detail/warpers.hpp>
 #include <opencv2/stitching/warpers.hpp>
 #include <algorithm>
 #include <cmath>
@@ -68,6 +77,12 @@ std::string str(JNIEnv* env, jstring s) {
     if (c) env->ReleaseStringUTFChars(s, c);
     return out;
 }
+
+cv::Ptr<cv::WarperCreator> makeWarperCreator(int proj) {
+    if (proj == 3) return cv::makePtr<cv::PlaneWarper>();
+    if (proj == 2) return cv::makePtr<cv::CylindricalWarper>();
+    return cv::makePtr<cv::SphericalWarper>();
+}
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -75,8 +90,8 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         JNIEnv* env, jobject, jobjectArray paths, jint projection, jboolean autoCrop, jstring outPath) {
     try {
         const jsize n = env->GetArrayLength(paths);
-        std::vector<cv::Mat> imgs;
-        imgs.reserve(static_cast<size_t>(n));
+        std::vector<cv::Mat> fullImgs;
+        fullImgs.reserve(static_cast<size_t>(n));
         for (jsize i = 0; i < n; ++i) {
             auto js = static_cast<jstring>(env->GetObjectArrayElement(paths, i));
             std::string p = str(env, js);
@@ -84,66 +99,193 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             cv::Mat m = cv::imread(p, cv::IMREAD_COLOR);
             if (!m.empty()) {
                 if (m.depth() != CV_8U) m.convertTo(m, CV_8U, 1.0 / 256.0);
-                // Keep individual input frames bounded so mobile RAM stays safe
-                const int maxSide = 2048;
+                const int maxSide = 1600;
                 int longest = std::max(m.cols, m.rows);
                 if (longest > maxSide) {
-                    double scale = static_cast<double>(maxSide) / static_cast<double>(longest);
-                    cv::resize(m, m, cv::Size(), scale, scale, cv::INTER_AREA);
+                    double s = static_cast<double>(maxSide) / static_cast<double>(longest);
+                    cv::resize(m, m, cv::Size(), s, s, cv::INTER_AREA);
                 }
-                imgs.push_back(m);
+                fullImgs.push_back(m);
             }
         }
-        if (imgs.size() < 2) {
+        if (fullImgs.size() < 2) {
             return env->NewStringUTF("FAILED // COULD NOT LOAD AT LEAST 2 IMAGES");
         }
 
-        auto st = cv::Stitcher::create(cv::Stitcher::PANORAMA);
-        st->setFeaturesFinder(cv::SIFT::create(3000));
-        st->setRegistrationResol(0.5);
-        st->setCompositingResol(0.5);
-        st->setWaveCorrection(true);
-        st->setSeamFinder(cv::makePtr<cv::detail::GraphCutSeamFinder>("COST_COLOR_GRAD"));
-        st->setExposureCompensator(cv::makePtr<cv::detail::BlocksGainCompensator>());
-        st->setBlender(cv::makePtr<cv::detail::MultiBandBlender>(false, 3));
+        // Downscale working frames for feature estimation & camera solve
+        std::vector<cv::Mat> workImgs;
+        workImgs.reserve(fullImgs.size());
+        double workScale = 1.0;
+        {
+            int longest = 0;
+            for (const auto& im : fullImgs) longest = std::max(longest, std::max(im.cols, im.rows));
+            if (longest > 960) workScale = 960.0 / static_cast<double>(longest);
+            for (const auto& im : fullImgs) {
+                if (workScale < 0.999) {
+                    cv::Mat sm;
+                    cv::resize(im, sm, cv::Size(), workScale, workScale, cv::INTER_AREA);
+                    workImgs.push_back(sm);
+                } else {
+                    workImgs.push_back(im.clone());
+                }
+            }
+        }
 
-        if (st->estimateTransform(imgs) != cv::Stitcher::OK)
-            return env->NewStringUTF("FAILED // NOT ENOUGH MATCHING DETAIL OR OVERLAP");
+        auto finder = cv::SIFT::create(2500);
+        std::vector<cv::detail::ImageFeatures> features(workImgs.size());
+        for (size_t i = 0; i < workImgs.size(); ++i) {
+            cv::detail::computeImageFeatures(finder, workImgs[i], features[i]);
+        }
+
+        cv::detail::BestOf2NearestMatcher matcher(false, 0.3f);
+        std::vector<cv::detail::MatchesInfo> pairwiseMatches;
+        matcher(features, pairwiseMatches);
+        matcher.collectGarbage();
+
+        cv::detail::HomographyBasedEstimator estimator;
+        std::vector<cv::detail::CameraParams> cameras;
+        if (!estimator(features, pairwiseMatches, cameras)) {
+            return env->NewStringUTF("FAILED // CAMERA ESTIMATION FAILED");
+        }
+
+        for (auto& cam : cameras) {
+            cv::Mat R;
+            cam.R.convertTo(R, CV_32F);
+            cam.R = R;
+            // Guard against implausible focal lengths that blow up warper canvas size
+            if (!std::isfinite(cam.focal) || cam.focal <= 50.0 || cam.focal > 15000.0) {
+                cam.focal = 800.0;
+            }
+        }
+
+        cv::detail::BundleAdjusterRay adjuster;
+        adjuster.setConfThresh(0.6f);
+        if (!adjuster(features, pairwiseMatches, cameras)) {
+            return env->NewStringUTF("FAILED // BUNDLE ADJUSTMENT FAILED");
+        }
+
+        std::vector<double> focals;
+        focals.reserve(cameras.size());
+        for (const auto& cam : cameras) {
+            if (std::isfinite(cam.focal) && cam.focal > 50.0 && cam.focal < 15000.0) {
+                focals.push_back(cam.focal);
+            }
+        }
+        if (focals.empty()) {
+            return env->NewStringUTF("FAILED // INVALID FOCAL ESTIMATE");
+        }
+        std::sort(focals.begin(), focals.end());
+        double medianFocal = focals[focals.size() / 2] / workScale;
 
         int proj = projection;
         if (proj == 0) {
             double widest = 0;
-            for (auto& a : st->cameras()) for (auto& b : st->cameras()) {
-                cv::Mat ra, rb; a.R.convertTo(ra, CV_64F); b.R.convertTo(rb, CV_64F);
-                widest = std::max(widest, std::acos(std::clamp(ra.col(2).dot(rb.col(2)), -1.0, 1.0)));
+            for (const auto& a : cameras) {
+                for (const auto& b : cameras) {
+                    cv::Mat ra, rb;
+                    a.R.convertTo(ra, CV_64F);
+                    b.R.convertTo(rb, CV_64F);
+                    widest = std::max(widest, std::acos(std::clamp(ra.col(2).dot(rb.col(2)), -1.0, 1.0)));
+                }
             }
             proj = widest < 0.6 ? 3 : 1;
         }
-        if (proj == 3) st->setWarper(cv::makePtr<cv::PlaneWarper>());
-        else if (proj == 2) st->setWarper(cv::makePtr<cv::CylindricalWarper>());
-        else st->setWarper(cv::makePtr<cv::SphericalWarper>());
 
-        cv::Mat pano;
-        cv::Stitcher::Status status = st->composePanorama(imgs, pano);
-        imgs.clear();
-        if (status != cv::Stitcher::OK) return env->NewStringUTF("FAILED // COMPOSE");
-        if (pano.empty() || pano.cols <= 0 || pano.rows <= 0 ||
-            static_cast<uint64_t>(pano.cols) * static_cast<uint64_t>(pano.rows) > 80000000ULL) {
-            return env->NewStringUTF("FAILED // UNSAFE OR EXPLODED PANORAMA DIMENSIONS");
+        auto warperCreator = makeWarperCreator(proj);
+        cv::Ptr<cv::detail::RotationWarper> warper = warperCreator->create(static_cast<float>(medianFocal));
+
+        const size_t numImgs = fullImgs.size();
+        std::vector<cv::Point> corners(numImgs);
+        std::vector<cv::UMat> masksWarped(numImgs);
+        std::vector<cv::Size> sizes(numImgs);
+
+        for (size_t i = 0; i < numImgs; ++i) {
+            sizes[i] = fullImgs[i].size();
+            cv::Mat K;
+            cameras[i].K().convertTo(K, CV_32F);
+            // Scale principal point and focal to fullImgs coordinates
+            double invWork = 1.0 / workScale;
+            K.at<float>(0, 0) = static_cast<float>(K.at<float>(0, 0) * invWork);
+            K.at<float>(1, 1) = static_cast<float>(K.at<float>(1, 1) * invWork);
+            K.at<float>(0, 2) = static_cast<float>(K.at<float>(0, 2) * invWork);
+            K.at<float>(1, 2) = static_cast<float>(K.at<float>(1, 2) * invWork);
+
+            cv::UMat mask(sizes[i], CV_8U, cv::Scalar::all(255));
+            corners[i] = warper->warp(fullImgs[i], K, cameras[i].R, cv::INTER_LINEAR, cv::BORDER_REFLECT, masksWarped[i]);
+            cv::UMat maskOut;
+            warper->warp(mask, K, cameras[i].R, cv::INTER_NEAREST, cv::BORDER_CONSTANT, maskOut);
+            masksWarped[i] = maskOut;
         }
-        if (pano.depth() != CV_8U) pano.convertTo(pano, CV_8U);
-        if (autoCrop) {
-            cv::Mat mask = st->resultMask().getMat(cv::ACCESS_READ);
-            cv::Rect roi = innerCrop(mask);
+
+        // Check projected ROI before allocating blender buffers
+        cv::Rect dstRoi = cv::detail::resultRoi(corners, sizes);
+        if (dstRoi.width <= 0 || dstRoi.height <= 0 ||
+            static_cast<uint64_t>(dstRoi.width) * static_cast<uint64_t>(dstRoi.height) > 64000000ULL) {
+            return env->NewStringUTF("FAILED // WARPED CANVAS EXCEEDED SAFE MEMORY LIMIT");
+        }
+
+        std::vector<cv::UMat> imgsWarped(numImgs);
+        for (size_t i = 0; i < numImgs; ++i) {
+            cv::Mat K;
+            cameras[i].K().convertTo(K, CV_32F);
+            double invWork = 1.0 / workScale;
+            K.at<float>(0, 0) = static_cast<float>(K.at<float>(0, 0) * invWork);
+            K.at<float>(1, 1) = static_cast<float>(K.at<float>(1, 1) * invWork);
+            K.at<float>(0, 2) = static_cast<float>(K.at<float>(0, 2) * invWork);
+            K.at<float>(1, 2) = static_cast<float>(K.at<float>(1, 2) * invWork);
+            warper->warp(fullImgs[i], K, cameras[i].R, cv::INTER_LINEAR, cv::BORDER_REFLECT, imgsWarped[i]);
+        }
+        fullImgs.clear();
+        workImgs.clear();
+
+        cv::Ptr<cv::detail::ExposureCompensator> compensator =
+            cv::makePtr<cv::detail::BlocksGainCompensator>();
+        compensator->feed(corners, imgsWarped, masksWarped);
+        for (size_t i = 0; i < numImgs; ++i) {
+            compensator->apply(static_cast<int>(i), corners[i], imgsWarped[i], masksWarped[i]);
+        }
+
+        cv::Ptr<cv::detail::SeamFinder> seamFinder =
+            cv::makePtr<cv::detail::GraphCutSeamFinder>("COST_COLOR_GRAD");
+        std::vector<cv::UMat> imgsWarpedF(numImgs);
+        for (size_t i = 0; i < numImgs; ++i) {
+            imgsWarped[i].convertTo(imgsWarpedF[i], CV_32F);
+        }
+        seamFinder->find(imgsWarpedF, corners, masksWarped);
+        imgsWarpedF.clear();
+
+        auto blender = cv::makePtr<cv::detail::FeatherBlender>(false, 0.02f);
+        blender->prepare(dstRoi);
+        for (size_t i = 0; i < numImgs; ++i) {
+            cv::Mat w16;
+            imgsWarped[i].convertTo(w16, CV_16S);
+            cv::Mat m8 = masksWarped[i].getMat(cv::ACCESS_READ);
+            blender->feed(w16, m8, corners[i]);
+        }
+
+        cv::Mat result, resultMask;
+        blender->blend(result, resultMask);
+        if (result.empty()) {
+            return env->NewStringUTF("FAILED // BLEND RETURNED EMPTY IMAGE");
+        }
+
+        cv::Mat pano8;
+        result.convertTo(pano8, CV_8U);
+        if (autoCrop && !resultMask.empty()) {
+            cv::Rect roi = innerCrop(resultMask);
             if (roi.width > 0 && roi.height > 0 &&
                 roi.x >= 0 && roi.y >= 0 &&
-                roi.x + roi.width <= pano.cols && roi.y + roi.height <= pano.rows) {
-                pano = pano(roi).clone();
+                roi.x + roi.width <= pano8.cols && roi.y + roi.height <= pano8.rows) {
+                pano8 = pano8(roi).clone();
             }
         }
-        if (!writeP3Png(str(env, outPath), pano)) return env->NewStringUTF("FAILED // PNG WRITE");
-        std::string msg = "STITCHED " + std::to_string(pano.cols) + "x" + std::to_string(pano.rows)
-                + " (" + std::to_string(st->component().size()) + " FRAMES USED)";
+
+        if (!writeP3Png(str(env, outPath), pano8)) {
+            return env->NewStringUTF("FAILED // PNG WRITE");
+        }
+
+        std::string msg = "STITCHED " + std::to_string(pano8.cols) + "x" + std::to_string(pano8.rows)
+                + " (" + std::to_string(numImgs) + " FRAMES USED)";
         return env->NewStringUTF(msg.c_str());
     } catch (const std::exception& e) {
         return env->NewStringUTF((std::string("FAILED // ") + e.what()).c_str());
