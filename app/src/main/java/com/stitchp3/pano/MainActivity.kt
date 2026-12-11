@@ -2,9 +2,6 @@ package com.stitchp3.pano
 
 import android.content.ContentValues
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.ColorSpace
-import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
@@ -22,14 +19,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.max
 
 class MainActivity : ComponentActivity() {
     companion object {
         init { System.loadLibrary("stitchp3_native") }
     }
 
-    external fun nativeStitchPanorama(paths: Array<String>, projection: Int, autoCrop: Boolean, outPath: String): String
+    external fun nativeStitchPanorama(paths: Array<String>, outPath: String): String
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,40 +36,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun toPng(uri: Uri, out: File, maxDim: Int = 2560): Boolean {
-        val mime = contentResolver.getType(uri)
-        if (mime == "image/png") {
-            val len = contentResolver.openInputStream(uri)?.use { it.available() } ?: -1
-            if (len in 1..(12 * 1024 * 1024)) {
-                contentResolver.openInputStream(uri)?.use { i ->
-                    out.outputStream().use { o -> i.copyTo(o) }
-                }
-                if (out.exists() && out.length() > 0) return true
-            }
-        }
-
-        val source = ImageDecoder.createSource(contentResolver, uri)
-        val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.DISPLAY_P3))
-            val longest = max(info.size.width, info.size.height)
-            if (longest > maxDim && maxDim > 0) {
-                val scale = maxDim.toFloat() / longest.toFloat()
-                decoder.setTargetSize(
-                    max(1, (info.size.width * scale).toInt()),
-                    max(1, (info.size.height * scale).toInt())
-                )
-            }
-        }
-        return try {
-            out.outputStream().use { o -> bmp.compress(Bitmap.CompressFormat.PNG, 100, o) }
-            out.exists() && out.length() > 0
-        } finally {
-            bmp.recycle()
-        }
+    private fun toPng(uri: Uri, file: File): Boolean {
+        require(contentResolver.getType(uri) == "image/png") { "Select PNG files only" }
+        contentResolver.openInputStream(uri)!!.use { i -> file.outputStream().use { i.copyTo(it) } }
+        return file.exists() && file.length() > 0
     }
 
-    private fun run(context: Context, uris: List<Uri>, projection: Int, crop: Boolean): String {
+    private fun run(context: Context, uris: List<Uri>): String {
         val inputs = mutableListOf<File>()
         val name = "StitchP3_${System.currentTimeMillis()}.png"
         val out = File(cacheDir, name)
@@ -83,12 +52,10 @@ class MainActivity : ComponentActivity() {
                 if (toPng(uri, f)) inputs.add(f)
             }
             if (inputs.size < 2) {
-                return "FAILED // COULD NOT PREPARE AT LEAST 2 IMAGES"
+                return "FAILED // COULD NOT PREPARE AT LEAST 2 PNG IMAGES"
             }
             val msg = nativeStitchPanorama(
                 inputs.map { it.absolutePath }.toTypedArray(),
-                projection,
-                crop,
                 out.absolutePath
             )
             if (msg.startsWith("STITCHED") && out.exists() && out.length() > 0) {
@@ -120,34 +87,23 @@ class MainActivity : ComponentActivity() {
     private fun Screen() {
         val scope = rememberCoroutineScope()
         var uris by remember { mutableStateOf(emptyList<Uri>()) }
-        var projection by remember { mutableIntStateOf(0) }
-        var crop by remember { mutableStateOf(true) }
         var busy by remember { mutableStateOf(false) }
-        var status by remember { mutableStateOf("Select 2 or more overlapping photos") }
+        var status by remember { mutableStateOf("Select 2 or more 16-bit Display P3 PNGs") }
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
-            if (it.isNotEmpty()) { uris = it; status = "${it.size} photos selected" }
+            if (it.isNotEmpty()) { uris = it; status = "${it.size} PNGs selected" }
         }
 
         Column(Modifier.safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("StitchP3", style = MaterialTheme.typography.headlineMedium)
-            Button({ picker.launch(arrayOf("image/*")) }, Modifier.fillMaxWidth(), enabled = !busy) {
-                Text("Select photos")
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("Auto" to 0, "Flat" to 3, "Cylinder" to 2, "Sphere" to 1).forEach { (label, code) ->
-                    FilterChip(selected = projection == code, onClick = { projection = code }, label = { Text(label) })
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Crop empty edges", Modifier.weight(1f))
-                Switch(checked = crop, onCheckedChange = { crop = it })
+            Button({ picker.launch(arrayOf("image/png")) }, Modifier.fillMaxWidth(), enabled = !busy) {
+                Text("Select PNGs")
             }
             Button(
                 onClick = {
                     busy = true
                     status = "Stitching..."
                     scope.launch {
-                        status = withContext(Dispatchers.Default) { run(applicationContext, uris, projection, crop) }
+                        status = withContext(Dispatchers.Default) { run(applicationContext, uris) }
                         busy = false
                     }
                 },
