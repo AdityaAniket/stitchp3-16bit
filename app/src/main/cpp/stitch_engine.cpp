@@ -87,8 +87,8 @@ cv::Ptr<cv::WarperCreator> makeWarperCreator(int proj) {
 bool blendFrames(
     bool useMultiBand,
     const cv::Rect& dstRoi,
-    const std::vector<cv::UMat>& imgsWarped,
-    const std::vector<cv::UMat>& masksWarped,
+    std::vector<cv::Mat>& imgsWarped,
+    std::vector<cv::Mat>& masksWarped,
     const std::vector<cv::Point>& corners,
     cv::Mat& outResult,
     cv::Mat& outMask
@@ -96,21 +96,22 @@ bool blendFrames(
     try {
         cv::Ptr<cv::detail::Blender> blender;
         if (useMultiBand) {
-            auto mbb = cv::makePtr<cv::detail::MultiBandBlender>(false, 3);
-            blender = mbb;
+            blender = cv::makePtr<cv::detail::MultiBandBlender>(0, 3);
         } else {
             blender = cv::makePtr<cv::detail::FeatherBlender>(0.05f);
         }
         blender->prepare(dstRoi);
         for (size_t i = 0; i < imgsWarped.size(); ++i) {
-            cv::Mat img8 = imgsWarped[i].getMat(cv::ACCESS_READ);
-            cv::Mat mask8 = masksWarped[i].getMat(cv::ACCESS_READ);
+            cv::Mat& img8 = imgsWarped[i];
+            cv::Mat& mask8 = masksWarped[i];
             if (img8.empty() || mask8.empty() || img8.size() != mask8.size()) continue;
             if (mask8.channels() != 1) cv::cvtColor(mask8, mask8, cv::COLOR_BGR2GRAY);
             if (mask8.depth() != CV_8U) mask8.convertTo(mask8, CV_8U);
             cv::Mat w16;
             img8.convertTo(w16, CV_16SC3);
+            img8.release();
             blender->feed(w16, mask8, corners[i]);
+            mask8.release();
         }
         blender->blend(outResult, outMask);
         return !outResult.empty();
@@ -134,7 +135,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             cv::Mat m = cv::imread(p, cv::IMREAD_COLOR);
             if (!m.empty()) {
                 if (m.depth() != CV_8U) m.convertTo(m, CV_8U, 1.0 / 256.0);
-                const int maxSide = 2560;
+                const int maxSide = 2048;
                 int longest = std::max(m.cols, m.rows);
                 if (longest > maxSide) {
                     double s = static_cast<double>(maxSide) / static_cast<double>(longest);
@@ -153,7 +154,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         {
             int longest = 0;
             for (const auto& im : fullImgs) longest = std::max(longest, std::max(im.cols, im.rows));
-            if (longest > 1280) workScale = 1280.0 / static_cast<double>(longest);
+            if (longest > 1024) workScale = 1024.0 / static_cast<double>(longest);
             for (const auto& im : fullImgs) {
                 if (workScale < 0.999) {
                     cv::Mat sm;
@@ -165,11 +166,12 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             }
         }
 
-        auto finder = cv::SIFT::create(4000);
+        auto finder = cv::SIFT::create(2200);
         std::vector<cv::detail::ImageFeatures> features(workImgs.size());
         for (size_t i = 0; i < workImgs.size(); ++i) {
             cv::detail::computeImageFeatures(finder, workImgs[i], features[i]);
         }
+        workImgs.clear();
 
         cv::detail::BestOf2NearestMatcher matcher(false, 0.3f);
         std::vector<cv::detail::MatchesInfo> pairwiseMatches;
@@ -186,8 +188,8 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             cv::Mat R;
             cam.R.convertTo(R, CV_32F);
             cam.R = R;
-            if (!std::isfinite(cam.focal) || cam.focal <= 50.0 || cam.focal > 15000.0) {
-                cam.focal = 1000.0;
+            if (!std::isfinite(cam.focal) || cam.focal <= 50.0 || cam.focal > 12000.0) {
+                cam.focal = 900.0;
             }
         }
 
@@ -196,11 +198,13 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         if (!adjuster(features, pairwiseMatches, cameras)) {
             return env->NewStringUTF("FAILED // BUNDLE ADJUSTMENT FAILED");
         }
+        features.clear();
+        pairwiseMatches.clear();
 
         std::vector<double> focals;
         focals.reserve(cameras.size());
         for (const auto& cam : cameras) {
-            if (std::isfinite(cam.focal) && cam.focal > 50.0 && cam.focal < 15000.0) {
+            if (std::isfinite(cam.focal) && cam.focal > 50.0 && cam.focal < 12000.0) {
                 focals.push_back(cam.focal);
             }
         }
@@ -224,67 +228,109 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             proj = widest < 0.6 ? 3 : 1;
         }
 
-        auto warperCreator = makeWarperCreator(proj);
-        cv::Ptr<cv::detail::RotationWarper> warper = warperCreator->create(static_cast<float>(medianFocal));
-
         const size_t numImgs = fullImgs.size();
         std::vector<cv::Point> corners(numImgs);
-        std::vector<cv::UMat> masksWarped(numImgs);
+        std::vector<cv::Mat> masksWarped(numImgs);
         std::vector<cv::Size> sizes(numImgs);
+        double warpScale = 1.0;
+        cv::Rect dstRoi;
 
-        for (size_t i = 0; i < numImgs; ++i) {
-            sizes[i] = fullImgs[i].size();
-            cv::Mat K;
-            cameras[i].K().convertTo(K, CV_32F);
-            double invWork = 1.0 / workScale;
-            K.at<float>(0, 0) = static_cast<float>(K.at<float>(0, 0) * invWork);
-            K.at<float>(1, 1) = static_cast<float>(K.at<float>(1, 1) * invWork);
-            K.at<float>(0, 2) = static_cast<float>(K.at<float>(0, 2) * invWork);
-            K.at<float>(1, 2) = static_cast<float>(K.at<float>(1, 2) * invWork);
+        // Compute ROI and downscale warp inputs if projected canvas would exceed 24 MP
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            auto warperCreator = makeWarperCreator(proj);
+            cv::Ptr<cv::detail::RotationWarper> warper =
+                warperCreator->create(static_cast<float>(medianFocal * warpScale));
 
-            cv::UMat mask(sizes[i], CV_8U, cv::Scalar::all(255));
-            corners[i] = warper->warp(fullImgs[i], K, cameras[i].R, cv::INTER_LANCZOS4, cv::BORDER_REFLECT, masksWarped[i]);
-            cv::UMat maskOut;
-            warper->warp(mask, K, cameras[i].R, cv::INTER_NEAREST, cv::BORDER_CONSTANT, maskOut);
-            masksWarped[i] = maskOut;
+            for (size_t i = 0; i < numImgs; ++i) {
+                int w = std::max(1, static_cast<int>(std::round(fullImgs[i].cols * warpScale)));
+                int h = std::max(1, static_cast<int>(std::round(fullImgs[i].rows * warpScale)));
+                sizes[i] = cv::Size(w, h);
+
+                cv::Mat K;
+                cameras[i].K().convertTo(K, CV_32F);
+                double scaleFactor = warpScale / workScale;
+                K.at<float>(0, 0) = static_cast<float>(K.at<float>(0, 0) * scaleFactor);
+                K.at<float>(1, 1) = static_cast<float>(K.at<float>(1, 1) * scaleFactor);
+                K.at<float>(0, 2) = static_cast<float>(K.at<float>(0, 2) * scaleFactor);
+                K.at<float>(1, 2) = static_cast<float>(K.at<float>(1, 2) * scaleFactor);
+
+                cv::Mat mask(sizes[i], CV_8U, cv::Scalar::all(255));
+                cv::UMat maskOut;
+                corners[i] = warper->warp(mask, K, cameras[i].R, cv::INTER_NEAREST, cv::BORDER_CONSTANT, maskOut);
+                masksWarped[i] = maskOut.getMat(cv::ACCESS_READ).clone();
+            }
+
+            dstRoi = cv::detail::resultRoi(corners, sizes);
+            if (dstRoi.width <= 0 || dstRoi.height <= 0) {
+                return env->NewStringUTF("FAILED // INVALID WARPED ROI");
+            }
+            uint64_t area = static_cast<uint64_t>(dstRoi.width) * static_cast<uint64_t>(dstRoi.height);
+            const uint64_t targetMaxPixels = 24000000ULL;
+            if (area <= targetMaxPixels || attempt == 1) {
+                if (area > 40000000ULL) {
+                    return env->NewStringUTF("FAILED // WARPED CANVAS EXCEEDED SAFE MEMORY LIMIT");
+                }
+                break;
+            }
+            warpScale *= std::sqrt(static_cast<double>(targetMaxPixels) / static_cast<double>(area));
         }
 
-        cv::Rect dstRoi = cv::detail::resultRoi(corners, sizes);
-        const uint64_t maxPixels = 64000000ULL;
-        if (dstRoi.width <= 0 || dstRoi.height <= 0 ||
-            static_cast<uint64_t>(dstRoi.width) * static_cast<uint64_t>(dstRoi.height) > maxPixels) {
-            return env->NewStringUTF("FAILED // WARPED CANVAS EXCEEDED SAFE MEMORY LIMIT");
-        }
+        auto warperCreator = makeWarperCreator(proj);
+        cv::Ptr<cv::detail::RotationWarper> warper =
+            warperCreator->create(static_cast<float>(medianFocal * warpScale));
 
-        std::vector<cv::UMat> imgsWarped(numImgs);
+        std::vector<cv::Mat> imgsWarped(numImgs);
         for (size_t i = 0; i < numImgs; ++i) {
+            cv::Mat src = fullImgs[i];
+            if (warpScale < 0.999) {
+                cv::resize(src, src, sizes[i], 0, 0, cv::INTER_AREA);
+            }
             cv::Mat K;
             cameras[i].K().convertTo(K, CV_32F);
-            double invWork = 1.0 / workScale;
-            K.at<float>(0, 0) = static_cast<float>(K.at<float>(0, 0) * invWork);
-            K.at<float>(1, 1) = static_cast<float>(K.at<float>(1, 1) * invWork);
-            K.at<float>(0, 2) = static_cast<float>(K.at<float>(0, 2) * invWork);
-            K.at<float>(1, 2) = static_cast<float>(K.at<float>(1, 2) * invWork);
-            warper->warp(fullImgs[i], K, cameras[i].R, cv::INTER_LANCZOS4, cv::BORDER_REFLECT, imgsWarped[i]);
+            double scaleFactor = warpScale / workScale;
+            K.at<float>(0, 0) = static_cast<float>(K.at<float>(0, 0) * scaleFactor);
+            K.at<float>(1, 1) = static_cast<float>(K.at<float>(1, 1) * scaleFactor);
+            K.at<float>(0, 2) = static_cast<float>(K.at<float>(0, 2) * scaleFactor);
+            K.at<float>(1, 2) = static_cast<float>(K.at<float>(1, 2) * scaleFactor);
+
+            cv::UMat warpedU;
+            warper->warp(src, K, cameras[i].R, cv::INTER_LINEAR, cv::BORDER_REFLECT, warpedU);
+            imgsWarped[i] = warpedU.getMat(cv::ACCESS_READ).clone();
         }
         fullImgs.clear();
-        workImgs.clear();
 
+        // Feed exposure compensator and seam finder using CPU Mats without keeping extra UMat pools
         cv::Ptr<cv::detail::ExposureCompensator> compensator =
             cv::makePtr<cv::detail::BlocksGainCompensator>();
-        compensator->feed(corners, imgsWarped, masksWarped);
-        for (size_t i = 0; i < numImgs; ++i) {
-            compensator->apply(static_cast<int>(i), corners[i], imgsWarped[i], masksWarped[i]);
+        {
+            std::vector<cv::UMat> compImgs(numImgs), compMasks(numImgs);
+            for (size_t i = 0; i < numImgs; ++i) {
+                compImgs[i] = imgsWarped[i].getUMat(cv::ACCESS_RW);
+                compMasks[i] = masksWarped[i].getUMat(cv::ACCESS_RW);
+            }
+            compensator->feed(corners, compImgs, compMasks);
+            for (size_t i = 0; i < numImgs; ++i) {
+                compensator->apply(static_cast<int>(i), corners[i], compImgs[i], compMasks[i]);
+                imgsWarped[i] = compImgs[i].getMat(cv::ACCESS_READ).clone();
+                masksWarped[i] = compMasks[i].getMat(cv::ACCESS_READ).clone();
+            }
         }
 
         cv::Ptr<cv::detail::SeamFinder> seamFinder =
             cv::makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR_GRAD);
-        std::vector<cv::UMat> imgsWarpedF(numImgs);
-        for (size_t i = 0; i < numImgs; ++i) {
-            imgsWarped[i].convertTo(imgsWarpedF[i], CV_32F);
+        {
+            std::vector<cv::UMat> seamImgs(numImgs), seamMasks(numImgs);
+            for (size_t i = 0; i < numImgs; ++i) {
+                cv::Mat f32;
+                imgsWarped[i].convertTo(f32, CV_32F);
+                seamImgs[i] = f32.getUMat(cv::ACCESS_READ);
+                seamMasks[i] = masksWarped[i].getUMat(cv::ACCESS_RW);
+            }
+            seamFinder->find(seamImgs, corners, seamMasks);
+            for (size_t i = 0; i < numImgs; ++i) {
+                masksWarped[i] = seamMasks[i].getMat(cv::ACCESS_READ).clone();
+            }
         }
-        seamFinder->find(imgsWarpedF, corners, masksWarped);
-        imgsWarpedF.clear();
 
         cv::Mat result, resultMask;
         if (!blendFrames(true, dstRoi, imgsWarped, masksWarped, corners, result, resultMask)) {
@@ -295,6 +341,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
 
         cv::Mat pano8;
         result.convertTo(pano8, CV_8U);
+        result.release();
         if (autoCrop && !resultMask.empty()) {
             cv::Rect roi = innerCrop(resultMask);
             if (roi.width > 0 && roi.height > 0 &&
