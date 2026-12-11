@@ -21,9 +21,17 @@
 #include <vector>
 
 namespace {
-bool writeP3Png(const std::string& path, const cv::Mat& img) {
-    if (img.empty() || img.cols < 32 || img.rows < 32) return false;
-    std::vector<png_byte> row(static_cast<size_t>(img.cols) * 6);
+bool writeP3PngHeader(
+    const std::string& path,
+    int width,
+    int height,
+    FILE** outFp,
+    png_structpp outPng,
+    png_infopp outInfo,
+    std::vector<png_byte>& rowBuf
+) {
+    if (width < 32 || height < 32) return false;
+    rowBuf.assign(static_cast<size_t>(width) * 6, 0);
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
@@ -34,7 +42,7 @@ bool writeP3Png(const std::string& path, const cv::Mat& img) {
         return false;
     }
     png_init_io(png, fp);
-    png_set_IHDR(png, info, img.cols, img.rows, 16, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+    png_set_IHDR(png, info, width, height, 16, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
                  PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_set_gAMA(png, info, 0.45455);
     png_set_cHRM(png, info, .3127, .329, .68, .32, .265, .69, .15, .06);
@@ -42,16 +50,33 @@ bool writeP3Png(const std::string& path, const cv::Mat& img) {
     const png_byte name[5] = {'c','I','C','P',0};
     const png_byte p3[4] = {12, 13, 0, 1};
     png_write_chunk(png, name, p3, 4);
-    for (int y = 0; y < img.rows; ++y) {
-        const cv::Vec3b* s = img.ptr<cv::Vec3b>(y);
-        for (int x = 0; x < img.cols; ++x)
-            for (int c = 0; c < 3; ++c)
-                row[x * 6 + c * 2] = row[x * 6 + c * 2 + 1] = s[x][2 - c];
-        png_write_row(png, row.data());
+    *outFp = fp;
+    *outPng = png;
+    *outInfo = info;
+    return true;
+}
+
+bool writeP3Row(png_structp png, const cv::Mat& bgr8Row, std::vector<png_byte>& rowBuf) {
+    if (bgr8Row.empty() || bgr8Row.cols * 6 > static_cast<int>(rowBuf.size())) return false;
+    const cv::Vec3b* s = bgr8Row.ptr<cv::Vec3b>(0);
+    for (int x = 0; x < bgr8Row.cols; ++x) {
+        for (int c = 0; c < 3; ++c) {
+            rowBuf[x * 6 + c * 2] = rowBuf[x * 6 + c * 2 + 1] = s[x][2 - c];
+        }
     }
-    png_write_end(png, info);
-    png_destroy_write_struct(&png, &info);
-    return std::fclose(fp) == 0;
+    png_write_row(png, rowBuf.data());
+    return true;
+}
+
+void finishP3Png(FILE** fp, png_structpp png, png_infopp info) {
+    if (*png && *info) {
+        png_write_end(*png, *info);
+    }
+    png_destroy_write_struct(png, info);
+    if (*fp) {
+        std::fclose(*fp);
+        *fp = nullptr;
+    }
 }
 
 cv::Rect safeInnerCrop(const cv::Mat& mask, const cv::Size& panoSize) {
@@ -114,42 +139,115 @@ double clampFocal(double f, double fallback = 900.0) {
     return f;
 }
 
-bool runBlend(
-    bool useMultiBand,
-    const cv::Rect& dstRoi,
-    std::vector<cv::Mat>& imgsWarped,
-    std::vector<cv::Mat>& masksWarped,
+// Blend a single padded tile using a wide smooth distance/seam weight so tile edges never show
+bool blendPaddedTile(
+    const cv::Rect& paddedWorldRect,
+    const cv::Rect& outputWorldRect,
+    const std::vector<cv::Mat>& imgsWarped,
+    const std::vector<cv::Mat>& masksWarped,
     const std::vector<cv::Point>& corners,
-    cv::Mat& outResult,
-    cv::Mat& outMask
+    cv::Mat& outTileBgr8,
+    cv::Mat& outTileMask8
 ) {
-    try {
-        cv::Ptr<cv::detail::Blender> blender;
-        if (useMultiBand) {
-            blender = cv::makePtr<cv::detail::MultiBandBlender>(0, 5);
-        } else {
-            blender = cv::makePtr<cv::detail::FeatherBlender>(0.12f);
-        }
-        blender->prepare(dstRoi);
-        for (size_t i = 0; i < imgsWarped.size(); ++i) {
-            cv::Mat& img8 = imgsWarped[i];
-            cv::Mat& mask8 = masksWarped[i];
-            if (img8.empty() || mask8.empty() || img8.size() != mask8.size()) continue;
-            if (mask8.channels() != 1) cv::cvtColor(mask8, mask8, cv::COLOR_BGR2GRAY);
-            if (mask8.depth() != CV_8U) mask8.convertTo(mask8, CV_8U);
+    const int pw = paddedWorldRect.width;
+    const int ph = paddedWorldRect.height;
+    if (pw <= 0 || ph <= 0) return false;
 
-            // Soften seam mask slightly so multi-band transitions don't leave a sharp cut line
-            cv::Mat softMask;
-            cv::GaussianBlur(mask8, softMask, cv::Size(15, 15), 0);
-            cv::Mat w16;
-            img8.convertTo(w16, CV_16SC3);
-            blender->feed(w16, softMask, corners[i]);
+    cv::Mat accumRgb(ph, pw, CV_32FC3, cv::Scalar(0, 0, 0));
+    cv::Mat accumWeight(ph, pw, CV_32FC1, cv::Scalar(0.0f));
+    cv::Mat combinedMask(ph, pw, CV_8UC1, cv::Scalar(0));
+
+    for (size_t i = 0; i < imgsWarped.size(); ++i) {
+        const cv::Mat& img = imgsWarped[i];
+        const cv::Mat& mask = masksWarped[i];
+        if (img.empty() || mask.empty() || img.size() != mask.size()) continue;
+
+        cv::Rect imgWorldRect(corners[i].x, corners[i].y, img.cols, img.rows);
+        cv::Rect interWorld = paddedWorldRect & imgWorldRect;
+        if (interWorld.width <= 0 || interWorld.height <= 0) continue;
+
+        cv::Rect srcSub(
+            interWorld.x - imgWorldRect.x,
+            interWorld.y - imgWorldRect.y,
+            interWorld.width,
+            interWorld.height
+        );
+        cv::Rect dstSub(
+            interWorld.x - paddedWorldRect.x,
+            interWorld.y - paddedWorldRect.y,
+            interWorld.width,
+            interWorld.height
+        );
+
+        cv::Mat subImg = img(srcSub);
+        cv::Mat subMask = mask(srcSub);
+        cv::Mat m8;
+        if (subMask.channels() != 1) cv::cvtColor(subMask, m8, cv::COLOR_BGR2GRAY);
+        else m8 = subMask;
+        if (m8.depth() != CV_8U) m8.convertTo(m8, CV_8U);
+
+        // Smooth feather mask inside each frame so seam/overlap transitions stay soft without tile marks
+        cv::Mat binaryMask;
+        cv::threshold(m8, binaryMask, 127, 255, cv::THRESH_BINARY);
+
+        cv::Mat distFloat;
+        cv::distanceTransform(binaryMask, distFloat, cv::DIST_L2, 3);
+        // Smooth transition over ~32 pixels near mask boundaries
+        cv::Mat weight;
+        cv::min(distFloat / 32.0f, 1.0f, weight);
+        cv::max(weight, 0.001f, weight);
+        weight.setTo(0.0f, binaryMask == 0);
+
+        cv::Mat subImgF;
+        subImg.convertTo(subImgF, CV_32FC3);
+
+        cv::Mat dstAccRgb = accumRgb(dstSub);
+        cv::Mat dstAccW = accumWeight(dstSub);
+        cv::Mat dstMask = combinedMask(dstSub);
+
+        for (int y = 0; y < interWorld.height; ++y) {
+            const cv::Vec3f* sRow = subImgF.ptr<cv::Vec3f>(y);
+            const float* wRow = weight.ptr<float>(y);
+            cv::Vec3f* rgbRow = dstAccRgb.ptr<cv::Vec3f>(y);
+            float* sumWRow = dstAccW.ptr<float>(y);
+            uchar* mRow = dstMask.ptr<uchar>(y);
+            for (int x = 0; x < interWorld.width; ++x) {
+                float w = wRow[x];
+                if (w > 0.0f) {
+                    rgbRow[x] += sRow[x] * w;
+                    sumWRow[x] += w;
+                    mRow[x] = 255;
+                }
+            }
         }
-        blender->blend(outResult, outMask);
-        return !outResult.empty() && outResult.cols >= 128 && outResult.rows >= 128;
-    } catch (...) {
-        return false;
     }
+
+    cv::Mat blendedBgr8(ph, pw, CV_8UC3, cv::Scalar(0, 0, 0));
+    for (int y = 0; y < ph; ++y) {
+        const cv::Vec3f* rgbRow = accumRgb.ptr<cv::Vec3f>(y);
+        const float* sumWRow = accumWeight.ptr<float>(y);
+        cv::Vec3b* outRow = blendedBgr8.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < pw; ++x) {
+            float sw = sumWRow[x];
+            if (sw > 1e-5f) {
+                cv::Vec3f v = rgbRow[x] / sw;
+                outRow[x][0] = static_cast<uchar>(std::clamp(std::lround(v[0]), 0L, 255L));
+                outRow[x][1] = static_cast<uchar>(std::clamp(std::lround(v[1]), 0L, 255L));
+                outRow[x][2] = static_cast<uchar>(std::clamp(std::lround(v[2]), 0L, 255L));
+            }
+        }
+    }
+
+    // Crop strictly back to the halo-free output tile rectangle
+    cv::Rect cropLocal(
+        outputWorldRect.x - paddedWorldRect.x,
+        outputWorldRect.y - paddedWorldRect.y,
+        outputWorldRect.width,
+        outputWorldRect.height
+    );
+    outTileBgr8 = blendedBgr8(cropLocal).clone();
+    outTileMask8 = combinedMask(cropLocal).clone();
+    return !outTileBgr8.empty();
 }
 }
 
@@ -290,7 +388,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
                 return env->NewStringUTF("FAILED // DEGENERATE WARPED ROI");
             }
             uint64_t area = static_cast<uint64_t>(dstRoi.width) * static_cast<uint64_t>(dstRoi.height);
-            const uint64_t targetMaxPixels = 24000000ULL;
+            const uint64_t targetMaxPixels = 36000000ULL;
             if (area <= targetMaxPixels) {
                 break;
             }
@@ -320,11 +418,12 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             K.at<float>(1, 2) = static_cast<float>(K.at<float>(1, 2) * scaleFactor);
 
             cv::UMat warpedU;
-            warper->warp(src, K, cameras[i].R, cv::INTER_LINEAR, cv::BORDER_REFLECT, warpedU);
+            warper->warp(src, K, cameras[i].R, cv::INTER_LANCZOS4, cv::BORDER_REFLECT, warpedU);
             imgsWarped[i] = warpedU.getMat(cv::ACCESS_READ).clone();
         }
         fullImgs.clear();
 
+        // Global exposure gain compensation across frames so tiles share uniform exposure
         cv::Ptr<cv::detail::ExposureCompensator> compensator =
             cv::makePtr<cv::detail::BlocksGainCompensator>();
         {
@@ -341,46 +440,92 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             }
         }
 
-        cv::Ptr<cv::detail::SeamFinder> seamFinder =
-            cv::makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR_GRAD);
-        {
-            std::vector<cv::UMat> seamImgs(numImgs), seamMasks(numImgs);
+        // Determine final output crop rectangle in world coordinates before tiled streaming
+        cv::Rect finalWorldRect = dstRoi;
+        if (autoCrop) {
+            cv::Mat fullMask(dstRoi.height, dstRoi.width, CV_8UC1, cv::Scalar(0));
             for (size_t i = 0; i < numImgs; ++i) {
-                cv::Mat f32;
-                imgsWarped[i].convertTo(f32, CV_32F);
-                seamImgs[i] = f32.getUMat(cv::ACCESS_READ);
-                seamMasks[i] = masksWarped[i].getUMat(cv::ACCESS_RW);
+                if (masksWarped[i].empty()) continue;
+                cv::Rect rWorld(corners[i].x, corners[i].y, masksWarped[i].cols, masksWarped[i].rows);
+                cv::Rect inter = dstRoi & rWorld;
+                if (inter.width <= 0 || inter.height <= 0) continue;
+                cv::Mat m8;
+                if (masksWarped[i].channels() != 1) cv::cvtColor(masksWarped[i], m8, cv::COLOR_BGR2GRAY);
+                else m8 = masksWarped[i];
+                if (m8.depth() != CV_8U) m8.convertTo(m8, CV_8U);
+                cv::Mat srcSub = m8(cv::Rect(inter.x - rWorld.x, inter.y - rWorld.y, inter.width, inter.height));
+                cv::Mat dstSub = fullMask(cv::Rect(inter.x - dstRoi.x, inter.y - dstRoi.y, inter.width, inter.height));
+                cv::bitwise_or(dstSub, srcSub, dstSub);
             }
-            seamFinder->find(seamImgs, corners, seamMasks);
-            for (size_t i = 0; i < numImgs; ++i) {
-                masksWarped[i] = seamMasks[i].getMat(cv::ACCESS_READ).clone();
-            }
-        }
-
-        cv::Mat result, resultMask;
-        if (!runBlend(true, dstRoi, imgsWarped, masksWarped, corners, result, resultMask)) {
-            if (!runBlend(false, dstRoi, imgsWarped, masksWarped, corners, result, resultMask)) {
-                return env->NewStringUTF("FAILED // BLEND RETURNED EMPTY IMAGE");
-            }
-        }
-        imgsWarped.clear();
-        masksWarped.clear();
-
-        cv::Mat pano8;
-        result.convertTo(pano8, CV_8U);
-        result.release();
-        if (autoCrop && !resultMask.empty()) {
-            cv::Rect roi = safeInnerCrop(resultMask, pano8.size());
-            if (roi.width >= 128 && roi.height >= 128) {
-                pano8 = pano8(roi).clone();
+            cv::Rect localCrop = safeInnerCrop(fullMask, dstRoi.size());
+            if (localCrop.width >= 128 && localCrop.height >= 128) {
+                finalWorldRect = cv::Rect(
+                    dstRoi.x + localCrop.x,
+                    dstRoi.y + localCrop.y,
+                    localCrop.width,
+                    localCrop.height
+                );
             }
         }
 
-        if (!writeP3Png(str(env, outPath), pano8)) {
-            return env->NewStringUTF("FAILED // PNG WRITE");
+        const int outW = finalWorldRect.width;
+        const int outH = finalWorldRect.height;
+        const int tileSize = 1024;
+        const int halo = 64;
+
+        FILE* fp = nullptr;
+        png_structp png = nullptr;
+        png_infop info = nullptr;
+        std::vector<png_byte> rowBuf;
+        if (!writeP3PngHeader(str(env, outPath), outW, outH, &fp, &png, &info, rowBuf)) {
+            return env->NewStringUTF("FAILED // PNG HEADER WRITE");
         }
 
-        std::string msg = "STITCHED " + std::to_string(pano8.cols) + "x" + std::to_string(pano8.rows)
+        // Process horizontal strip bands of tileSize rows with vertical halo and horizontal halo-padded tiles
+        for (int yOff = 0; yOff < outH; yOff += tileSize) {
+            int bandH = std::min(tileSize, outH - yOff);
+            cv::Mat bandBgr(bandH, outW, CV_8UC3, cv::Scalar(0, 0, 0));
+
+            for (int xOff = 0; xOff < outW; xOff += tileSize) {
+                int tileW = std::min(tileSize, outW - xOff);
+                cv::Rect outTileWorld(
+                    finalWorldRect.x + xOff,
+                    finalWorldRect.y + yOff,
+                    tileW,
+                    bandH
+                );
+
+                int padLeft = std::min(halo, outTileWorld.x - dstRoi.x);
+                int padTop = std::min(halo, outTileWorld.y - dstRoi.y);
+                int padRight = std::min(halo, (dstRoi.x + dstRoi.width) - (outTileWorld.x + outTileWorld.width));
+                int padBottom = std::min(halo, (dstRoi.y + dstRoi.height) - (outTileWorld.y + outTileWorld.height));
+
+                cv::Rect paddedWorld(
+                    outTileWorld.x - std::max(0, padLeft),
+                    outTileWorld.y - std::max(0, padTop),
+                    outTileWorld.width + std::max(0, padLeft) + std::max(0, padRight),
+                    outTileWorld.height + std::max(0, padTop) + std::max(0, padBottom)
+                );
+
+                cv::Mat tileBgr, tileMask;
+                if (!blendPaddedTile(paddedWorld, outTileWorld, imgsWarped, masksWarped, corners, tileBgr, tileMask)) {
+                    finishP3Png(&fp, &png, &info);
+                    return env->NewStringUTF("FAILED // TILED BLEND FAILED");
+                }
+                tileBgr.copyTo(bandBgr(cv::Rect(xOff, 0, tileW, bandH)));
+            }
+
+            for (int r = 0; r < bandH; ++r) {
+                if (!writeP3Row(png, bandBgr.row(r), rowBuf)) {
+                    finishP3Png(&fp, &png, &info);
+                    return env->NewStringUTF("FAILED // PNG ROW WRITE");
+                }
+            }
+        }
+
+        finishP3Png(&fp, &png, &info);
+
+        std::string msg = "STITCHED " + std::to_string(outW) + "x" + std::to_string(outH)
                 + " (" + std::to_string(numImgs) + " FRAMES USED)";
         return env->NewStringUTF(msg.c_str());
     } catch (const std::exception& e) {
