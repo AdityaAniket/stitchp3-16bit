@@ -7,6 +7,7 @@
 #include <opencv2/stitching/warpers.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -83,6 +84,13 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             cv::Mat m = cv::imread(p, cv::IMREAD_COLOR);
             if (!m.empty()) {
                 if (m.depth() != CV_8U) m.convertTo(m, CV_8U, 1.0 / 256.0);
+                // Keep individual input frames bounded so mobile RAM stays safe
+                const int maxSide = 2048;
+                int longest = std::max(m.cols, m.rows);
+                if (longest > maxSide) {
+                    double scale = static_cast<double>(maxSide) / static_cast<double>(longest);
+                    cv::resize(m, m, cv::Size(), scale, scale, cv::INTER_AREA);
+                }
                 imgs.push_back(m);
             }
         }
@@ -91,13 +99,13 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         }
 
         auto st = cv::Stitcher::create(cv::Stitcher::PANORAMA);
-        st->setFeaturesFinder(cv::SIFT::create(4000));
-        st->setRegistrationResol(0.6);
-        st->setCompositingResol(cv::Stitcher::ORIG_RESOL);
+        st->setFeaturesFinder(cv::SIFT::create(3000));
+        st->setRegistrationResol(0.5);
+        st->setCompositingResol(0.5);
         st->setWaveCorrection(true);
         st->setSeamFinder(cv::makePtr<cv::detail::GraphCutSeamFinder>("COST_COLOR_GRAD"));
         st->setExposureCompensator(cv::makePtr<cv::detail::BlocksGainCompensator>());
-        st->setBlender(cv::makePtr<cv::detail::MultiBandBlender>(false, 4));
+        st->setBlender(cv::makePtr<cv::detail::MultiBandBlender>(false, 3));
 
         if (st->estimateTransform(imgs) != cv::Stitcher::OK)
             return env->NewStringUTF("FAILED // NOT ENOUGH MATCHING DETAIL OR OVERLAP");
@@ -119,11 +127,19 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         cv::Stitcher::Status status = st->composePanorama(imgs, pano);
         imgs.clear();
         if (status != cv::Stitcher::OK) return env->NewStringUTF("FAILED // COMPOSE");
+        if (pano.empty() || pano.cols <= 0 || pano.rows <= 0 ||
+            static_cast<uint64_t>(pano.cols) * static_cast<uint64_t>(pano.rows) > 80000000ULL) {
+            return env->NewStringUTF("FAILED // UNSAFE OR EXPLODED PANORAMA DIMENSIONS");
+        }
         if (pano.depth() != CV_8U) pano.convertTo(pano, CV_8U);
         if (autoCrop) {
             cv::Mat mask = st->resultMask().getMat(cv::ACCESS_READ);
             cv::Rect roi = innerCrop(mask);
-            if (roi.width > 0 && roi.height > 0) pano = pano(roi).clone();
+            if (roi.width > 0 && roi.height > 0 &&
+                roi.x >= 0 && roi.y >= 0 &&
+                roi.x + roi.width <= pano.cols && roi.y + roi.height <= pano.rows) {
+                pano = pano(roi).clone();
+            }
         }
         if (!writeP3Png(str(env, outPath), pano)) return env->NewStringUTF("FAILED // PNG WRITE");
         std::string msg = "STITCHED " + std::to_string(pano.cols) + "x" + std::to_string(pano.rows)
