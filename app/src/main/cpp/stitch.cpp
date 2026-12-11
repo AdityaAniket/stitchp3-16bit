@@ -92,7 +92,7 @@ static string stitch(const vector<string>&paths,const string&out){
   for(int i=0;i<n;i++){
     cams[i].R=Rs[i]; fs.push_back(cams[i].focal);
     yaw=std::max(yaw,std::abs(std::atan2((double)Rs[i].at<float>(0,2),(double)Rs[i].at<float>(2,2))));
-    pitch=std::max(pitch,std::abs(std::asin(std::min(1.f,std::max(-1.f,Rs[i].at<float>(1,2))))));
+    pitch=std::max<double>(pitch,std::abs(std::asin(std::min<double>(1.0,std::max<double>(-1.0,Rs[i].at<float>(1,2))))));
   }
   std::sort(fs.begin(),fs.end()); double f=fs[n/2];
   // 2. Projection surface
