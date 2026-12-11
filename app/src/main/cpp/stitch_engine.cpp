@@ -246,7 +246,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         }
 
         cv::Ptr<cv::detail::SeamFinder> seamFinder =
-            cv::makePtr<cv::detail::GraphCutSeamFinder>("COST_COLOR_GRAD");
+            cv::makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR_GRAD);
         std::vector<cv::UMat> imgsWarpedF(numImgs);
         for (size_t i = 0; i < numImgs; ++i) {
             imgsWarped[i].convertTo(imgsWarpedF[i], CV_32F);
@@ -254,7 +254,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         seamFinder->find(imgsWarpedF, corners, masksWarped);
         imgsWarpedF.clear();
 
-        auto blender = cv::makePtr<cv::detail::FeatherBlender>(false, 0.02f);
+        auto blender = cv::makePtr<cv::detail::FeatherBlender>(0.02f);
         blender->prepare(dstRoi);
         for (size_t i = 0; i < numImgs; ++i) {
             cv::Mat w16;
