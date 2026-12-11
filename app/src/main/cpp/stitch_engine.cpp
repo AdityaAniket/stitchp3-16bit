@@ -99,7 +99,8 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             cv::Mat m = cv::imread(p, cv::IMREAD_COLOR);
             if (!m.empty()) {
                 if (m.depth() != CV_8U) m.convertTo(m, CV_8U, 1.0 / 256.0);
-                const int maxSide = 1600;
+                // Higher input ceiling than 1600px for crisper detail while staying mobile-safe
+                const int maxSide = 3072;
                 int longest = std::max(m.cols, m.rows);
                 if (longest > maxSide) {
                     double s = static_cast<double>(maxSide) / static_cast<double>(longest);
@@ -112,14 +113,14 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             return env->NewStringUTF("FAILED // COULD NOT LOAD AT LEAST 2 IMAGES");
         }
 
-        // Downscale working frames for feature estimation & camera solve
+        // Higher working resolution (~1400px) for sharper feature alignment
         std::vector<cv::Mat> workImgs;
         workImgs.reserve(fullImgs.size());
         double workScale = 1.0;
         {
             int longest = 0;
             for (const auto& im : fullImgs) longest = std::max(longest, std::max(im.cols, im.rows));
-            if (longest > 960) workScale = 960.0 / static_cast<double>(longest);
+            if (longest > 1400) workScale = 1400.0 / static_cast<double>(longest);
             for (const auto& im : fullImgs) {
                 if (workScale < 0.999) {
                     cv::Mat sm;
@@ -131,7 +132,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             }
         }
 
-        auto finder = cv::SIFT::create(2500);
+        auto finder = cv::SIFT::create(4000);
         std::vector<cv::detail::ImageFeatures> features(workImgs.size());
         for (size_t i = 0; i < workImgs.size(); ++i) {
             cv::detail::computeImageFeatures(finder, workImgs[i], features[i]);
@@ -152,9 +153,8 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             cv::Mat R;
             cam.R.convertTo(R, CV_32F);
             cam.R = R;
-            // Guard against implausible focal lengths that blow up warper canvas size
             if (!std::isfinite(cam.focal) || cam.focal <= 50.0 || cam.focal > 15000.0) {
-                cam.focal = 800.0;
+                cam.focal = 1000.0;
             }
         }
 
@@ -203,7 +203,6 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             sizes[i] = fullImgs[i].size();
             cv::Mat K;
             cameras[i].K().convertTo(K, CV_32F);
-            // Scale principal point and focal to fullImgs coordinates
             double invWork = 1.0 / workScale;
             K.at<float>(0, 0) = static_cast<float>(K.at<float>(0, 0) * invWork);
             K.at<float>(1, 1) = static_cast<float>(K.at<float>(1, 1) * invWork);
@@ -211,16 +210,16 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             K.at<float>(1, 2) = static_cast<float>(K.at<float>(1, 2) * invWork);
 
             cv::UMat mask(sizes[i], CV_8U, cv::Scalar::all(255));
-            corners[i] = warper->warp(fullImgs[i], K, cameras[i].R, cv::INTER_LINEAR, cv::BORDER_REFLECT, masksWarped[i]);
+            corners[i] = warper->warp(fullImgs[i], K, cameras[i].R, cv::INTER_LANCZOS4, cv::BORDER_REFLECT, masksWarped[i]);
             cv::UMat maskOut;
             warper->warp(mask, K, cameras[i].R, cv::INTER_NEAREST, cv::BORDER_CONSTANT, maskOut);
             masksWarped[i] = maskOut;
         }
 
-        // Check projected ROI before allocating blender buffers
         cv::Rect dstRoi = cv::detail::resultRoi(corners, sizes);
+        const uint64_t maxPixels = 64000000ULL;
         if (dstRoi.width <= 0 || dstRoi.height <= 0 ||
-            static_cast<uint64_t>(dstRoi.width) * static_cast<uint64_t>(dstRoi.height) > 64000000ULL) {
+            static_cast<uint64_t>(dstRoi.width) * static_cast<uint64_t>(dstRoi.height) > maxPixels) {
             return env->NewStringUTF("FAILED // WARPED CANVAS EXCEEDED SAFE MEMORY LIMIT");
         }
 
@@ -233,7 +232,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             K.at<float>(1, 1) = static_cast<float>(K.at<float>(1, 1) * invWork);
             K.at<float>(0, 2) = static_cast<float>(K.at<float>(0, 2) * invWork);
             K.at<float>(1, 2) = static_cast<float>(K.at<float>(1, 2) * invWork);
-            warper->warp(fullImgs[i], K, cameras[i].R, cv::INTER_LINEAR, cv::BORDER_REFLECT, imgsWarped[i]);
+            warper->warp(fullImgs[i], K, cameras[i].R, cv::INTER_LANCZOS4, cv::BORDER_REFLECT, imgsWarped[i]);
         }
         fullImgs.clear();
         workImgs.clear();
@@ -254,7 +253,8 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         seamFinder->find(imgsWarpedF, corners, masksWarped);
         imgsWarpedF.clear();
 
-        auto blender = cv::makePtr<cv::detail::FeatherBlender>(0.02f);
+        // Multi-band blending smooths seams across frequency bands without a hard feather line
+        auto blender = cv::makePtr<cv::detail::MultiBandBlender>(false, 5);
         blender->prepare(dstRoi);
         for (size_t i = 0; i < numImgs; ++i) {
             cv::Mat w16;
