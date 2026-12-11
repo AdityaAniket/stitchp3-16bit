@@ -83,6 +83,41 @@ cv::Ptr<cv::WarperCreator> makeWarperCreator(int proj) {
     if (proj == 2) return cv::makePtr<cv::CylindricalWarper>();
     return cv::makePtr<cv::SphericalWarper>();
 }
+
+bool blendFrames(
+    bool useMultiBand,
+    const cv::Rect& dstRoi,
+    const std::vector<cv::UMat>& imgsWarped,
+    const std::vector<cv::UMat>& masksWarped,
+    const std::vector<cv::Point>& corners,
+    cv::Mat& outResult,
+    cv::Mat& outMask
+) {
+    try {
+        cv::Ptr<cv::detail::Blender> blender;
+        if (useMultiBand) {
+            auto mbb = cv::makePtr<cv::detail::MultiBandBlender>(false, 3);
+            blender = mbb;
+        } else {
+            blender = cv::makePtr<cv::detail::FeatherBlender>(0.05f);
+        }
+        blender->prepare(dstRoi);
+        for (size_t i = 0; i < imgsWarped.size(); ++i) {
+            cv::Mat img8 = imgsWarped[i].getMat(cv::ACCESS_READ);
+            cv::Mat mask8 = masksWarped[i].getMat(cv::ACCESS_READ);
+            if (img8.empty() || mask8.empty() || img8.size() != mask8.size()) continue;
+            if (mask8.channels() != 1) cv::cvtColor(mask8, mask8, cv::COLOR_BGR2GRAY);
+            if (mask8.depth() != CV_8U) mask8.convertTo(mask8, CV_8U);
+            cv::Mat w16;
+            img8.convertTo(w16, CV_16SC3);
+            blender->feed(w16, mask8, corners[i]);
+        }
+        blender->blend(outResult, outMask);
+        return !outResult.empty();
+    } catch (...) {
+        return false;
+    }
+}
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -99,8 +134,7 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             cv::Mat m = cv::imread(p, cv::IMREAD_COLOR);
             if (!m.empty()) {
                 if (m.depth() != CV_8U) m.convertTo(m, CV_8U, 1.0 / 256.0);
-                // Higher input ceiling than 1600px for crisper detail while staying mobile-safe
-                const int maxSide = 3072;
+                const int maxSide = 2560;
                 int longest = std::max(m.cols, m.rows);
                 if (longest > maxSide) {
                     double s = static_cast<double>(maxSide) / static_cast<double>(longest);
@@ -113,14 +147,13 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
             return env->NewStringUTF("FAILED // COULD NOT LOAD AT LEAST 2 IMAGES");
         }
 
-        // Higher working resolution (~1400px) for sharper feature alignment
         std::vector<cv::Mat> workImgs;
         workImgs.reserve(fullImgs.size());
         double workScale = 1.0;
         {
             int longest = 0;
             for (const auto& im : fullImgs) longest = std::max(longest, std::max(im.cols, im.rows));
-            if (longest > 1400) workScale = 1400.0 / static_cast<double>(longest);
+            if (longest > 1280) workScale = 1280.0 / static_cast<double>(longest);
             for (const auto& im : fullImgs) {
                 if (workScale < 0.999) {
                     cv::Mat sm;
@@ -253,20 +286,11 @@ Java_com_stitchp3_pano_MainActivity_nativeStitchPanorama(
         seamFinder->find(imgsWarpedF, corners, masksWarped);
         imgsWarpedF.clear();
 
-        // Multi-band blending smooths seams across frequency bands without a hard feather line
-        auto blender = cv::makePtr<cv::detail::MultiBandBlender>(false, 5);
-        blender->prepare(dstRoi);
-        for (size_t i = 0; i < numImgs; ++i) {
-            cv::Mat w16;
-            imgsWarped[i].convertTo(w16, CV_16S);
-            cv::Mat m8 = masksWarped[i].getMat(cv::ACCESS_READ);
-            blender->feed(w16, m8, corners[i]);
-        }
-
         cv::Mat result, resultMask;
-        blender->blend(result, resultMask);
-        if (result.empty()) {
-            return env->NewStringUTF("FAILED // BLEND RETURNED EMPTY IMAGE");
+        if (!blendFrames(true, dstRoi, imgsWarped, masksWarped, corners, result, resultMask)) {
+            if (!blendFrames(false, dstRoi, imgsWarped, masksWarped, corners, result, resultMask)) {
+                return env->NewStringUTF("FAILED // BLEND RETURNED EMPTY IMAGE");
+            }
         }
 
         cv::Mat pano8;
